@@ -1,7 +1,7 @@
 //! The eframe application: frame loop, input handling and the central world view.
 
 use crate::brain::Brain;
-use crate::config::{Config, INPUT_EXTRA, TrackCfg, TrackKind, TrainingMode};
+use crate::config::{Config, INPUT_EXTRA, Rules, TrackCfg, TrackKind, TrainingMode};
 use crate::editor::Editor;
 use crate::ladder::Ladder;
 use crate::render::{self, Scene};
@@ -77,6 +77,8 @@ pub struct App {
     pub world: World,
     /// Track settings the running world was built from; differs while the user is mid-edit.
     pub applied_track: TrackCfg,
+    /// Scoring rules the current records were set under.
+    applied_rules: Rules,
     pub track_error: Option<String>,
     pub view: ViewOpts,
     pub cam: Camera,
@@ -123,6 +125,7 @@ impl App {
         let ladder = Ladder::new(cfg.track.width);
         let mut app = App {
             applied_track: cfg.track.clone(),
+            applied_rules: cfg.rules(),
             cfg,
             world,
             track_error: None,
@@ -264,7 +267,7 @@ impl App {
     fn ladder_epoch(&mut self) {
         self.ladder.track_base_width(self.cfg.track.width);
         let finished = self.world.evo.history.last().map_or(0, |s| s.finished);
-        let record = self.world.evo.best_ever.as_ref().and_then(|c| c.lap_time);
+        let record = self.world.best_lap;
         let mastered = self.ladder.epoch(
             record,
             finished,
@@ -278,7 +281,7 @@ impl App {
 
     /// Move to the next, harder random track. The brains come along.
     pub fn advance_track(&mut self) {
-        let record = self.world.evo.best_ever.as_ref().and_then(|c| c.lap_time);
+        let record = self.world.best_lap;
         let (kind, width) = self.ladder.next_track();
         let detail = match &kind {
             TrackKind::Random { complexity, .. } => {
@@ -306,8 +309,21 @@ impl App {
         self.rebuild_track();
     }
 
+    /// Once the user lets go of the mouse, drop records and per-car bests that were set under
+    /// different scoring rules, so they can't block every new result.
+    fn sync_rules(&mut self, ctx: &egui::Context) {
+        let rules = self.cfg.rules();
+        if rules == self.applied_rules || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.applied_rules = rules;
+        self.world.rules_changed();
+        self.toast("Race settings changed: records reset, brains kept");
+    }
+
     /// Build the track from the current settings and drop the cars onto it.
     fn rebuild_track(&mut self) {
+        self.applied_rules = self.cfg.rules();
         self.applied_track = self.cfg.track.clone();
         self.ladder.reset_progress();
         match build_track(&self.cfg) {
@@ -537,11 +553,18 @@ impl App {
 
     fn hud_lines(&self) -> Vec<String> {
         let w = &self.world;
+        let lap = |t: Option<f32>| t.map_or("-".to_string(), |t| format!("{t:.2}s"));
+        let laps = format!(
+            "fastest lap {} | this epoch {} | last epoch {}",
+            lap(w.best_lap),
+            lap(w.epoch_best_lap),
+            lap(w.evo.history.last().and_then(|s| s.best_time))
+        );
         let best = w.evo.best_ever.as_ref().map_or("-".to_string(), |c| {
-            let lap = c
-                .lap_time
-                .map_or("no lap yet".to_string(), |t| format!("{t:.2}s lap"));
-            format!("{:.0} ({lap}, epoch {})", c.fitness, c.generation)
+            let run = c.lap_time.map_or("not finished".to_string(), |t| {
+                format!("finished the race in {t:.2}s")
+            });
+            format!("{:.0} ({run}, epoch {})", c.fitness, c.generation)
         });
         let status = match w.mode {
             TrainingMode::Generational => format!(
@@ -559,7 +582,7 @@ impl App {
                 w.cars.len()
             ),
         };
-        let mut lines = vec![status, format!("best {best}")];
+        let mut lines = vec![status, laps, format!("best run {best}")];
         if self.cfg.race.endless {
             lines.push(format!(
                 "endless level {} | {}/{} epochs without a faster lap",
@@ -590,6 +613,7 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
         self.advance(dt);
         self.sync_track(&ctx);
+        self.sync_rules(&ctx);
 
         self.top_bar(ui);
         if self.view.plots {

@@ -14,6 +14,35 @@ pub const TRAIL_DT: f32 = DT * TRAIL_EVERY as f32;
 /// Progress units a car must gain to count as "still making progress".
 const STALL_GAIN: f32 = 15.0;
 
+/// Times every lap a car completes, so lap records can update the moment a lap ends rather than
+/// only when a whole race is finished.
+#[derive(Clone, Debug, Default)]
+pub struct LapTimer {
+    pub done: u32,
+    started: f32,
+    pub last: Option<f32>,
+    pub best: Option<f32>,
+    /// The lap time, on the one step a lap was completed. Cleared on the next update.
+    pub event: Option<f32>,
+}
+
+impl LapTimer {
+    /// `furthest` is the furthest progress reached so far (it never goes down, so wobbling over the
+    /// line can't count twice), `lap_length` the track length, `age` the car's time on the clock.
+    pub fn update(&mut self, furthest: f32, lap_length: f32, age: f32) {
+        self.event = None;
+        let laps = (furthest.max(0.0) / lap_length) as u32;
+        while self.done < laps {
+            let t = age - self.started;
+            self.started = age;
+            self.last = Some(t);
+            self.best = Some(self.best.map_or(t, |b| b.min(t)));
+            self.event = Some(t);
+            self.done += 1;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CarState {
     Alive,
@@ -47,7 +76,9 @@ pub struct Car {
     pub best_progress: f32,
     pub age: f32,
     pub steps: u32,
+    /// Time to finish the whole race (all laps), if it did.
     pub finish_time: Option<f32>,
+    pub laps: LapTimer,
     gain_ref: f32,
     last_gain_age: f32,
 
@@ -78,6 +109,7 @@ impl Car {
             age: 0.0,
             steps: 0,
             finish_time: None,
+            laps: LapTimer::default(),
             gain_ref: 0.0,
             last_gain_age: 0.0,
             sensors: vec![1.0; rays],
@@ -172,6 +204,7 @@ impl Car {
 
         self.age += DT;
         self.steps += 1;
+        self.laps.update(self.best_progress, track.length, self.age);
         if self.steps.is_multiple_of(TRAIL_EVERY) {
             self.trail.push(self.pos);
         }
@@ -274,5 +307,35 @@ mod tests {
             prev = car.progress;
         }
         assert!(car.progress > 10.0);
+    }
+
+    #[test]
+    fn lap_timer_times_each_lap_and_remembers_the_best() {
+        let mut t = LapTimer::default();
+        let len = 1000.0;
+        t.update(400.0, len, 4.0);
+        assert_eq!((t.done, t.last, t.event), (0, None, None));
+        t.update(1005.0, len, 10.0); // first lap took 10 s
+        assert_eq!(
+            (t.done, t.last, t.best, t.event),
+            (1, Some(10.0), Some(10.0), Some(10.0))
+        );
+        t.update(1500.0, len, 14.0);
+        assert_eq!(
+            t.event, None,
+            "the event only lasts for the step the lap ended"
+        );
+        t.update(2001.0, len, 18.0); // second lap took 8 s
+        assert_eq!((t.done, t.last, t.best), (2, Some(8.0), Some(8.0)));
+        t.update(3001.0, len, 30.0); // third lap took 12 s, best stays 8
+        assert_eq!((t.last, t.best), (Some(12.0), Some(8.0)));
+    }
+
+    #[test]
+    fn lap_timer_ignores_progress_that_never_reached_the_line() {
+        let mut t = LapTimer::default();
+        t.update(-50.0, 1000.0, 1.0);
+        t.update(999.0, 1000.0, 9.0);
+        assert_eq!((t.done, t.best), (0, None));
     }
 }

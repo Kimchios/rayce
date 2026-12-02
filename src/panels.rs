@@ -728,8 +728,15 @@ impl App {
                 );
                 row("age", format!("{:.2} s", car.age));
                 row("fitness", format!("{:.0}", car.fitness(track, cfg)));
+                row(
+                    "laps done",
+                    format!("{} / {}", car.laps.done, cfg.race.laps),
+                );
+                let lap = |t: Option<f32>| t.map_or("-".to_string(), |t| format!("{t:.2} s"));
+                row("last lap", lap(car.laps.last));
+                row("best lap", lap(car.laps.best));
                 if let Some(t) = car.finish_time {
-                    row("lap time", format!("{t:.2} s"));
+                    row("race time", format!("{t:.2} s"));
                 }
             });
 
@@ -759,7 +766,7 @@ impl App {
                         },
                     );
                     row(
-                        "best lap",
+                        "best race time",
                         l.best_time.map_or("-".into(), |t| format!("{t:.2} s")),
                     );
                 });
@@ -864,7 +871,7 @@ impl App {
                         });
                     cols[1].label(RichText::new(format!("Fastest lap per {unit} (s)")).small());
                     Plot::new("laps").height(h).show(&mut cols[1], |p| {
-                        p.line(Line::new("lap time", laps).color(Color32::LIGHT_GREEN));
+                        p.line(Line::new("fastest lap", laps).color(Color32::LIGHT_GREEN));
                     });
                     cols[2].label(RichText::new(format!("Finished vs crashed per {unit}")).small());
                     Plot::new("outcomes")

@@ -32,6 +32,10 @@ pub struct World {
     pub rays: usize,
     /// Set for one step whenever a generation (or continuous epoch) just ended.
     pub generation_ended: bool,
+    /// Fastest single lap any car has driven on this track, updated the moment a lap ends.
+    pub best_lap: Option<f32>,
+    /// Fastest single lap in the current epoch (or generation).
+    pub epoch_best_lap: Option<f32>,
     pub mode: TrainingMode,
     /// Continuous mode only: one private training state per car, same index as `cars`.
     pub lineages: Vec<Lineage>,
@@ -63,6 +67,8 @@ impl World {
             steps: 0,
             rays: cfg.sensors.rays,
             generation_ended: false,
+            best_lap: None,
+            epoch_best_lap: None,
             mode: cfg.race.mode,
             lineages: Vec::new(),
             episodes: 0,
@@ -116,6 +122,7 @@ impl World {
         }
         self.time += DT;
         self.steps += 1;
+        self.collect_laps();
 
         match self.mode {
             TrainingMode::Generational => {
@@ -153,7 +160,7 @@ impl World {
             generation: self.evo.generation,
             best: fitness[best_i],
             avg: fitness.iter().sum::<f32>() / fitness.len() as f32,
-            best_time: fastest(finished.iter().copied()),
+            best_time: self.epoch_best_lap.take(),
             finished: finished.len(),
             crashed: self
                 .cars
@@ -242,7 +249,7 @@ impl World {
                 .map(|o| o.fitness)
                 .fold(f32::NEG_INFINITY, f32::max),
             avg: window.iter().map(|o| o.fitness).sum::<f32>() / n,
-            best_time: fastest(window.iter().filter_map(|o| o.finish_time)),
+            best_time: self.epoch_best_lap.take(),
             finished: window.iter().filter(|o| o.finish_time.is_some()).count(),
             crashed: window.iter().filter(|o| o.crashed).count(),
         };
@@ -251,6 +258,30 @@ impl World {
             self.cars[i] = Car::new(i, self.lineages[i].best.clone(), &self.track, self.rays);
         }
         self.generation_ended = true;
+    }
+
+    /// Fold laps completed this step into the track and epoch records.
+    fn collect_laps(&mut self) {
+        for lap in self.cars.iter().filter_map(|c| c.laps.event) {
+            self.best_lap = Some(self.best_lap.map_or(lap, |b| b.min(lap)));
+            self.epoch_best_lap = Some(self.epoch_best_lap.map_or(lap, |b| b.min(lap)));
+        }
+    }
+
+    /// The scoring rules changed (laps, bonuses, time limit, car physics, ...). Scores from before
+    /// are no longer comparable with new ones, so every record and every car's own best is
+    /// dropped. The brains are kept.
+    pub fn rules_changed(&mut self) {
+        self.clear_records();
+        self.window.clear();
+        self.lineages.iter_mut().for_each(Lineage::invalidate);
+    }
+
+    /// Forget all progress on the current track.
+    fn clear_records(&mut self) {
+        self.evo.clear_progress();
+        self.best_lap = None;
+        self.epoch_best_lap = None;
     }
 
     pub fn lineage(&self, car: usize) -> Option<&Lineage> {
@@ -298,7 +329,7 @@ impl World {
     /// Brand new random population; forget all progress.
     pub fn reset_population(&mut self, cfg: &Config) {
         self.mode = cfg.race.mode;
-        self.evo.clear_progress();
+        self.clear_records();
         self.episodes = 0;
         self.rays = cfg.sensors.rays;
         let brains = self
@@ -310,7 +341,7 @@ impl World {
     /// Replace the population with `brain` and mutated variants of it.
     pub fn seed_with(&mut self, brain: &Brain, cfg: &Config) {
         self.mode = cfg.race.mode;
-        self.evo.clear_progress();
+        self.clear_records();
         self.episodes = 0;
         self.rays = brain.layers[0].saturating_sub(crate::config::INPUT_EXTRA);
         let brains = self.evo.population_from(brain, cfg.race.population, cfg);
@@ -322,7 +353,7 @@ impl World {
     pub fn set_track(&mut self, track: Track) {
         let brains = self.current_brains();
         self.track = track;
-        self.evo.clear_progress();
+        self.clear_records();
         self.episodes = 0;
         self.window.clear();
         self.lineages.iter_mut().for_each(Lineage::invalidate);
@@ -377,10 +408,6 @@ fn spawn(brains: &[Brain], track: &Track, rays: usize) -> Vec<Car> {
         .enumerate()
         .map(|(i, b)| Car::new(i, b.clone(), track, rays))
         .collect()
-}
-
-fn fastest(times: impl Iterator<Item = f32>) -> Option<f32> {
-    times.fold(None, |m, t| Some(m.map_or(t, |x: f32| x.min(t))))
 }
 
 #[cfg(test)]
@@ -530,5 +557,86 @@ mod tests {
             start.dist(again) < 1.0,
             "ghost should restart after one loop"
         );
+    }
+
+    #[test]
+    fn lap_records_update_the_moment_a_lap_ends() {
+        let cfg = config(TrainingMode::Continuous, 30);
+        let mut w = world(&cfg);
+        let len = w.track.length;
+        w.cars[0].laps.update(len + 1.0, len, 9.0);
+        w.collect_laps();
+        assert_eq!((w.best_lap, w.epoch_best_lap), (Some(9.0), Some(9.0)));
+        w.cars[1].laps.update(len + 1.0, len, 7.5);
+        w.collect_laps();
+        assert_eq!(w.best_lap, Some(7.5));
+        w.cars[2].laps.update(len + 1.0, len, 8.5);
+        w.collect_laps();
+        assert_eq!(
+            w.best_lap,
+            Some(7.5),
+            "a slower lap must not replace the record"
+        );
+    }
+
+    #[test]
+    fn epoch_stats_use_the_fastest_lap_and_the_epoch_record_resets() {
+        let cfg = config(TrainingMode::Continuous, 30);
+        let mut w = world(&cfg);
+        let len = w.track.length;
+        w.cars[0].laps.update(len + 1.0, len, 7.5);
+        w.collect_laps();
+        w.end_epoch(&cfg);
+        assert_eq!(w.evo.history.last().unwrap().best_time, Some(7.5));
+        assert_eq!(w.epoch_best_lap, None, "the next epoch starts fresh");
+        assert_eq!(w.best_lap, Some(7.5), "the all-time record stays");
+        w.set_track(Track::random(5, 1.0, cfg.track.width));
+        assert_eq!(w.best_lap, None, "a new track has no record yet");
+    }
+
+    #[test]
+    fn a_multi_lap_race_reports_single_laps_not_the_whole_race() {
+        let mut cfg = config(TrainingMode::Continuous, 60);
+        cfg.race.laps = 3;
+        cfg.race.generation_time = 120.0;
+        let mut w = world(&cfg);
+        for _ in 0..60 * 400 {
+            w.step(&cfg);
+            if let (Some(lap), Some(race)) = (
+                w.best_lap,
+                w.evo.best_ever.as_ref().and_then(|c| c.lap_time),
+            ) {
+                assert!(
+                    lap <= race / 3.0 + 0.05,
+                    "fastest lap {lap} can't be slower than the average lap {}",
+                    race / 3.0
+                );
+                return;
+            }
+        }
+        panic!("nobody finished a 3-lap race in the time given");
+    }
+
+    #[test]
+    fn changing_the_rules_drops_stale_records_but_keeps_the_brains() {
+        let cfg = config(TrainingMode::Continuous, 40);
+        let mut w = world(&cfg);
+        while w.evo.best_ever.is_none() || w.lineages.iter().all(|l| !l.evaluated()) {
+            w.step(&cfg);
+        }
+        let brains: Vec<Brain> = w.lineages.iter().map(|l| l.best.clone()).collect();
+        w.best_lap = Some(1.0);
+        w.rules_changed();
+        assert!(
+            w.evo.best_ever.is_none(),
+            "an old champion is unbeatable under new rules"
+        );
+        assert_eq!(w.best_lap, None);
+        assert!(
+            w.lineages.iter().all(|l| !l.evaluated()),
+            "every car must be allowed to set a new best"
+        );
+        let after: Vec<Brain> = w.lineages.iter().map(|l| l.best.clone()).collect();
+        assert_eq!(brains, after);
     }
 }

@@ -27,7 +27,7 @@ pub fn run(
     let goal = cfg.race.laps as f32 * world.track.length;
     println!(
         "{:>5} {:>9} {:>9} {:>8} {:>9} {:>7} {:>7}",
-        "gen", "best", "avg", "lap%", "best time", "finish", "crash"
+        "gen", "best", "avg", "lap%", "best lap", "finish", "crash"
     );
     let started = std::time::Instant::now();
     let mut done = 0;

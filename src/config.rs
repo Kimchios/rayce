@@ -258,7 +258,38 @@ pub struct Config {
     pub track: TrackCfg,
 }
 
+/// Everything that changes what a given brain scores. When any of it changes, old records and
+/// per-car bests no longer mean anything and have to be thrown away.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rules {
+    track: TrackCfg,
+    car: CarCfg,
+    fov_deg: f32,
+    range: f32,
+    laps: u32,
+    generation_time: f32,
+    stagnation_time: f32,
+    finish_bonus: f32,
+    speed_bonus: f32,
+}
+
 impl Config {
+    /// The settings that decide how a run is scored. Changing the network or the evolution
+    /// settings does not change them.
+    pub fn rules(&self) -> Rules {
+        Rules {
+            track: self.track.clone(),
+            car: self.car.clone(),
+            fov_deg: self.sensors.fov_deg,
+            range: self.sensors.range,
+            laps: self.race.laps,
+            generation_time: self.race.generation_time,
+            stagnation_time: self.race.stagnation_time,
+            finish_bonus: self.race.finish_bonus,
+            speed_bonus: self.race.speed_bonus,
+        }
+    }
+
     /// Network layer sizes implied by this config: rays + speed + slip -> hidden -> steer, throttle.
     pub fn layers(&self) -> Vec<usize> {
         let mut l = vec![self.sensors.rays + INPUT_EXTRA];
@@ -379,5 +410,25 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"race":{"population":777}}"#).unwrap();
         assert_eq!(cfg.race.population, 777);
         assert_eq!(cfg.car, CarCfg::default());
+    }
+
+    #[test]
+    fn rules_change_with_anything_that_affects_scoring_and_nothing_else() {
+        let base = Config::default();
+        let changed = |f: fn(&mut Config)| {
+            let mut c = base.clone();
+            f(&mut c);
+            c.rules() != base.rules()
+        };
+        assert!(changed(|c| c.race.laps = 9));
+        assert!(changed(|c| c.race.speed_bonus = 7.0));
+        assert!(changed(|c| c.race.generation_time = 99.0));
+        assert!(changed(|c| c.car.max_speed = 999.0));
+        assert!(changed(|c| c.sensors.range = 500.0));
+        assert!(changed(|c| c.track.width = 70.0));
+        assert!(!changed(|c| c.evo.mutation_rate = 0.5));
+        assert!(!changed(|c| c.evo.hidden = vec![64]));
+        assert!(!changed(|c| c.race.population = 900));
+        assert!(!changed(|c| c.sensors.rays = 61));
     }
 }
