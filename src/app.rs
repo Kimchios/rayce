@@ -1,8 +1,9 @@
 //! The eframe application: frame loop, input handling and the central world view.
 
 use crate::brain::Brain;
-use crate::config::{Config, INPUT_EXTRA, TrackCfg};
+use crate::config::{Config, INPUT_EXTRA, TrackCfg, TrackKind, TrainingMode};
 use crate::editor::Editor;
+use crate::ladder::Ladder;
 use crate::render::{self, Scene};
 use crate::sim::{World, build_track};
 use crate::view::{CamMode, Camera, ViewOpts};
@@ -85,6 +86,7 @@ pub struct App {
     pub dev: bool,
     pub tab: Tab,
     pub editor: Editor,
+    pub ladder: Ladder,
     pub toast: Option<(String, Instant)>,
     pub brain_files: Vec<String>,
     pub track_files: Vec<String>,
@@ -117,6 +119,7 @@ impl App {
             s.spacing.slider_width = 150.0;
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         });
+        let ladder = Ladder::new(cfg.track.width);
         let mut app = App {
             applied_track: cfg.track.clone(),
             cfg,
@@ -137,6 +140,7 @@ impl App {
             dev: opts.dev,
             tab: Tab::Race,
             editor: Editor::default(),
+            ladder,
             toast: None,
             brain_files: crate::editor::list_json("brains"),
             track_files: crate::editor::list_json(crate::editor::TRACK_DIR),
@@ -205,33 +209,77 @@ impl App {
     fn advance(&mut self, dt: f32) {
         let started = Instant::now();
         let mut steps = 0u32;
-        let run = &mut self.run;
         if self.editor.active {
             // the road is being edited; the world is frozen until the user is done
-        } else if run.paused {
-            if std::mem::take(&mut run.step_once) {
-                self.world.step(&self.cfg);
+        } else if self.run.paused {
+            if std::mem::take(&mut self.run.step_once) {
+                self.step_world();
                 steps = 1;
             }
-        } else if run.turbo {
+        } else if self.run.turbo {
             while started.elapsed() < FRAME_BUDGET {
-                self.world.step(&self.cfg);
+                self.step_world();
                 steps += 1;
             }
         } else {
-            run.accum += dt * 60.0 * run.speed;
-            let want = run.accum.floor();
-            run.accum -= want;
+            self.run.accum += dt * 60.0 * self.run.speed;
+            let want = self.run.accum.floor();
+            self.run.accum -= want;
             for _ in 0..want as u32 {
-                self.world.step(&self.cfg);
+                self.step_world();
                 steps += 1;
                 if started.elapsed() > FRAME_BUDGET {
-                    run.accum = 0.0; // can't keep up; drop the backlog instead of spiralling
+                    self.run.accum = 0.0; // can't keep up; drop the backlog instead of spiralling
                     break;
                 }
             }
         }
-        run.sps += (steps as f32 / dt.max(1e-3) - run.sps) * 0.1;
+        self.run.sps += (steps as f32 / dt.max(1e-3) - self.run.sps) * 0.1;
+    }
+
+    fn step_world(&mut self) {
+        self.world.step(&self.cfg);
+        if self.world.generation_ended && self.cfg.race.endless {
+            self.ladder_epoch();
+        }
+    }
+
+    /// Called at the end of every epoch in endless mode.
+    fn ladder_epoch(&mut self) {
+        self.ladder.track_base_width(self.cfg.track.width);
+        let finished = self.world.evo.history.last().map_or(0, |s| s.finished);
+        let record = self.world.evo.best_ever.as_ref().and_then(|c| c.lap_time);
+        let mastered = self.ladder.epoch(
+            record,
+            finished,
+            self.world.cars.len(),
+            self.cfg.race.endless_patience,
+        );
+        if mastered {
+            self.advance_track();
+        }
+    }
+
+    /// Move to the next, harder random track. The brains come along.
+    pub fn advance_track(&mut self) {
+        let record = self.world.evo.best_ever.as_ref().and_then(|c| c.lap_time);
+        let (kind, width) = self.ladder.next_track();
+        let detail = match &kind {
+            TrackKind::Random { complexity, .. } => {
+                format!("complexity {complexity:.2}, width {width:.0}")
+            }
+            _ => String::new(),
+        };
+        self.cfg.track.kind = kind;
+        self.cfg.track.width = width;
+        let mastered = record.map_or(String::new(), |t| {
+            format!("Track mastered, best lap {t:.2}s. ")
+        });
+        self.toast(format!(
+            "{mastered}Level {}: new track ({detail})",
+            self.ladder.level
+        ));
+        self.rebuild_track();
     }
 
     /// Rebuild the track once the user has let go of the mouse after changing track settings.
@@ -239,7 +287,13 @@ impl App {
         if self.cfg.track == self.applied_track || ctx.input(|i| i.pointer.any_down()) {
             return;
         }
+        self.rebuild_track();
+    }
+
+    /// Build the track from the current settings and drop the cars onto it.
+    fn rebuild_track(&mut self) {
         self.applied_track = self.cfg.track.clone();
+        self.ladder.reset_progress();
         match build_track(&self.cfg) {
             Ok(track) => {
                 self.world.set_track(track);
@@ -270,7 +324,7 @@ impl App {
             self.dev = !self.dev;
         }
         if restart {
-            self.world.restart_generation();
+            self.world.restart_generation(&self.cfg);
         }
         if turbo {
             self.run.turbo = !self.run.turbo;
@@ -471,10 +525,10 @@ impl App {
             let lap = c
                 .lap_time
                 .map_or("no lap yet".to_string(), |t| format!("{t:.2}s lap"));
-            format!("{:.0} ({lap}, gen {})", c.fitness, c.generation)
+            format!("{:.0} ({lap}, epoch {})", c.fitness, c.generation)
         });
-        vec![
-            format!(
+        let status = match w.mode {
+            TrainingMode::Generational => format!(
                 "generation {}   t {:.1}/{:.0}s   alive {}/{}",
                 w.evo.generation,
                 w.time,
@@ -482,16 +536,31 @@ impl App {
                 w.alive_count(),
                 w.cars.len()
             ),
-            format!("best {best}"),
-            format!(
-                "{} | {:.0}u | {} rays | {:.0} steps/s{}",
-                w.track.name,
-                w.track.length,
-                w.rays,
-                self.run.sps,
-                if self.run.paused { " | PAUSED" } else { "" }
+            TrainingMode::Continuous => format!(
+                "epoch {}   attempts {}   cars {}",
+                w.evo.generation,
+                w.episodes,
+                w.cars.len()
             ),
-        ]
+        };
+        let mut lines = vec![status, format!("best {best}")];
+        if self.cfg.race.endless {
+            lines.push(format!(
+                "endless level {} | {}/{} epochs without a faster lap",
+                self.ladder.level,
+                self.ladder.stale(),
+                self.cfg.race.endless_patience
+            ));
+        }
+        lines.push(format!(
+            "{} | {:.0}u | {} rays | {:.0} steps/s{}",
+            w.track.name,
+            w.track.length,
+            w.rays,
+            self.run.sps,
+            if self.run.paused { " | PAUSED" } else { "" }
+        ));
+        lines
     }
 }
 

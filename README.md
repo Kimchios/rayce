@@ -39,14 +39,29 @@ All of it is in the left panel and applies live, except where noted.
 
 | Tab | What's in it |
 | --- | --- |
-| **Race** | cars (10 to 3000), generation length, stall timeout, laps, finish and speed bonus, seed, save/load config and brains |
+| **Race** | training mode, endless mode, cars (10 to 3000), time limit, stall timeout, laps, finish and speed bonus, seed, save/load config and brains |
 | **Car** | top speed, acceleration, braking, turn rate, grip (drifty to on rails), input response, size |
 | **Sensors** | ray count (1 to 31), field of view (20 to 360 deg), range |
-| **Evolution** | hidden layers, selection, elitism, crossover, mutation rate and strength, fresh random brains, adaptive mutation |
+| **Evolution** | hidden layers, selection, elitism, crossover, mutation rate, strength and spread, fresh random brains, adaptive mutation, how many weak drivers get replaced |
 | **Track** | six presets, seeded random tracks, road width, the editor |
 | **View** | camera, which cars show rays, FOV cone, ghost, racing line, trails, overlays |
 
 Ray count and hidden layers change the shape of the network, so they need a fresh population (a button shows up in the top bar). Changing the track keeps your evolved brains and drops them on the new road. Speed goes from 0.1x to 64x, and turbo runs as fast as each frame allows.
+
+### Training modes
+
+| Mode | What happens |
+| --- | --- |
+| **Continuous** (default) | every car has its own brain and trains itself. The moment it dies it respawns with a small tweak of its own best brain, and it only keeps the tweak if it did better. Each car adapts its own step size. Once per epoch (as many attempts as there are cars) the weakest drivers are replaced by children of the best |
+| **Generational** | everyone races, dead cars wait, then the whole population is replaced at once |
+
+Same number of attempts gets the same result. On Speedway every run, in both modes, ends at a 15.0 s lap. Continuous gets there with about a third of the simulated time (89 to 110 minutes against 307 to 343 for 600 attempts per car, two seeds), because nobody sits around dead waiting for the others.
+
+### Endless mode
+
+Cars hit the limit of a track fast, and after that there's nothing left to learn on it. So when the best lap hasn't gotten meaningfully faster (0.25%) for 25 epochs, and at least 5% of the cars finish, they get a new random track. Every level has more bends and a slightly narrower road, down to 64 wide. Their brains come along, so they have to get smarter, not just faster.
+
+It's on by default. Turn it off in the Race tab, change the patience there, or hit *Next track now* to skip ahead.
 
 ### Tracks
 
@@ -103,7 +118,7 @@ Drag to pan, scroll to zoom, click a car to select it. In the editor: click adds
 | **Think** | a small tanh network, `rays + 2 -> 10 -> 8 -> 2` by default. Outputs are steering and throttle in [-1, 1]. Negative throttle brakes, cars never reverse |
 | **Drive** | 60 Hz fixed step. Drag is tuned so full throttle hits your top speed. Sideways speed decays at the grip rate, so low grip really drifts |
 | **Score** | fitness is distance along the centerline. Cars that finish get a bonus that grows the earlier they finish, which is what pushes them from "can finish" to "finishes fast" |
-| **Evolve** | the top cars survive unchanged, the rest are bred with selection, crossover and Gaussian mutation, plus a few fresh random brains. If progress stalls, mutation strength goes up until it moves again |
+| **Evolve** | continuous: each car keeps its best brain and tweaks it, with a step size that grows when a tweak works and shrinks when it doesn't. Generational: the top cars survive unchanged and the rest are bred with selection, crossover and Gaussian mutation, plus a few fresh random brains |
 | **Tracks** | a closed centripetal Catmull-Rom spline resampled into evenly spaced points. Anything that folds over itself gets rejected |
 
 Same seed and same settings give the exact same run.
@@ -131,6 +146,7 @@ The GUI sits at 120 fps (my display's limit) with 1,500 cars on screen. Cars upd
 | `--gens <N>` | generations to run headless (default 40) |
 | `--config <file>` | load settings from JSON |
 | `--track <name>` | `oval`, `speedway`, `clover`, `bean`, `serpentine`, `grandprix`, or `random:<seed>` |
+| `--mode <name>` | `continuous` (default) or `generational` |
 | `--pop <N>` | population size |
 | `--seed <N>` | RNG seed |
 | `--load <file>` | start from a saved brain |
@@ -160,7 +176,8 @@ cargo run --release -- --headless --track random:42 --pop 500 --gens 60 --save-b
 | `brain.rs` | the network, mutation, crossover, save/load |
 | `car.rs` | physics, sensors, race bookkeeping |
 | `track.rs` | spline tracks, validation, presets, raycasts |
-| `evolution.rs` | selection, breeding, adaptive mutation |
+| `evolution.rs` | selection, breeding, per-car lineages, culling |
+| `ladder.rs` | endless mode: when a track counts as mastered, and the next one |
 | `sim.rs` | the world and the generation loop |
 | `headless.rs` | windowless runner |
 | `app.rs` | eframe app, frame loop, input |
@@ -179,6 +196,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 ## Limits
 
+- Lap times plateau. On Speedway every run lands on about 15.0 s, which is as fast as this track and these car settings allow. To go faster, change the car (top speed, acceleration, grip) and they re-adapt. Endless mode is there for the rest.
 - Cars don't see or hit each other. They race the clock, not each other.
 - I've only run it on macOS. It's built on eframe so Linux and Windows should work, but I haven't tried.
 - A saved brain only fits a network of the same shape. Loading one changes your ray and layer settings to match.

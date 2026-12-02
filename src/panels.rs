@@ -66,8 +66,13 @@ impl App {
                 ui.checkbox(&mut self.run.turbo, "Turbo")
                     .on_hover_text("Simulate as fast as the frame budget allows (T)");
                 ui.separator();
-                if ui.button("Restart generation").on_hover_text("R").clicked() {
-                    self.world.restart_generation();
+                let restart = if self.cfg.race.mode == TrainingMode::Continuous {
+                    "Restart cars"
+                } else {
+                    "Restart generation"
+                };
+                if ui.button(restart).on_hover_text("R").clicked() {
+                    self.world.restart_generation(&self.cfg);
                 }
                 if ui
                     .button("New population")
@@ -128,6 +133,41 @@ impl App {
     }
 
     fn tab_race(&mut self, ui: &mut Ui) {
+        heading(ui, "Training");
+        ui.horizontal(|ui| {
+            for m in TrainingMode::ALL {
+                ui.selectable_value(&mut self.cfg.race.mode, m, m.label());
+            }
+        });
+        note(ui, self.cfg.race.mode.blurb());
+        let continuous = self.cfg.race.mode == TrainingMode::Continuous;
+
+        heading(ui, "Endless mode");
+        ui.checkbox(
+            &mut self.cfg.race.endless,
+            "Move to a harder track once this one is mastered",
+        )
+        .on_hover_text(
+            "When the best lap stops getting meaningfully faster, the cars get a new random track with more bends and a narrower road. Their brains carry over, so they have to get smarter.",
+        );
+        ui.add_enabled(
+            self.cfg.race.endless,
+            Slider::new(&mut self.cfg.race.endless_patience, 5..=300)
+                .text("epochs without a faster lap"),
+        );
+        note(
+            ui,
+            &format!(
+                "level {}   {}/{} epochs without a faster lap",
+                self.ladder.level,
+                self.ladder.stale(),
+                self.cfg.race.endless_patience
+            ),
+        );
+        if ui.button("Next track now").clicked() {
+            self.advance_track();
+        }
+
         let r = &mut self.cfg.race;
         heading(ui, "Population");
         ui.add(
@@ -135,11 +175,22 @@ impl App {
                 .logarithmic(true)
                 .text("cars"),
         );
-        note(ui, "Takes effect at the next generation.");
+        note(
+            ui,
+            if continuous {
+                "Cars are added or removed right away."
+            } else {
+                "Takes effect at the next generation."
+            },
+        );
         ui.add(
             Slider::new(&mut r.generation_time, 5.0..=300.0)
                 .suffix(" s")
-                .text("generation time"),
+                .text(if continuous {
+                    "time limit per attempt"
+                } else {
+                    "generation time"
+                }),
         );
         ui.add(
             Slider::new(&mut r.stagnation_time, 0.0..=30.0)
@@ -309,6 +360,13 @@ impl App {
             );
         }
 
+        let continuous = self.cfg.race.mode == TrainingMode::Continuous;
+        if continuous {
+            note(
+                ui,
+                "Continuous: selection and crossover are used when the weakest drivers get replaced. Strength is each car's starting step size; every car then adapts its own.",
+            );
+        }
         let e = &mut self.cfg.evo;
         heading(ui, "Selection");
         ComboBox::from_id_salt("selection")
@@ -327,7 +385,10 @@ impl App {
             }
             Selection::RankRoulette => {}
         }
-        ui.add(Slider::new(&mut e.elitism, 0..=50).text("elites kept"));
+        ui.add_enabled(
+            !continuous,
+            Slider::new(&mut e.elitism, 0..=50).text("elites kept"),
+        );
         ui.add(Slider::new(&mut e.fresh_blood, 0.0..=0.5).text("fresh random brains"));
 
         heading(ui, "Crossover");
@@ -348,17 +409,30 @@ impl App {
             .on_hover_text("Chance each weight is perturbed.");
         ui.add(Slider::new(&mut e.mutation_strength, 0.0..=2.0).text("strength"))
             .on_hover_text("Standard deviation of the perturbation.");
-        ui.checkbox(
-            &mut e.adaptive,
-            "Adaptive: boost mutation when progress stalls",
-        );
-        note(
-            ui,
-            &format!(
-                "current strength multiplier: x{:.2}",
-                self.world.evo.strength_mult
+        ui.add_enabled(
+            !continuous,
+            Slider::new(&mut e.mutation_spread, 0.0..=1.5).text("strength spread"),
+        )
+        .on_hover_text("Generational: each child gets the base strength times a random factor, so some children polish the line and some jump far.");
+        ui.add_enabled(
+            !continuous,
+            egui::Checkbox::new(
+                &mut e.adaptive,
+                "Adaptive: boost mutation when progress stalls",
             ),
         );
+        if continuous {
+            ui.add(Slider::new(&mut e.cull_fraction, 0.0..=0.6).text("replace weakest per epoch"))
+                .on_hover_text("Once per epoch this share of the worst drivers is replaced by children of the best.");
+        } else {
+            note(
+                ui,
+                &format!(
+                    "current strength multiplier: x{:.2}",
+                    self.world.evo.strength_mult
+                ),
+            );
+        }
         ui.add_space(6.0);
         if ui.button("Reset evolution settings").clicked() {
             self.cfg.evo = EvoCfg::default();
@@ -625,6 +699,37 @@ impl App {
                 }
             });
 
+        if let Some(l) = self.world.lineage(car.id) {
+            heading(ui, "Training (this car)");
+            egui::Grid::new("lineage")
+                .num_columns(2)
+                .spacing([14.0, 3.0])
+                .show(ui, |ui| {
+                    let mut row = |k: &str, v: String| {
+                        ui.label(RichText::new(k).weak());
+                        ui.monospace(v);
+                        ui.end_row();
+                    };
+                    row("attempts", format!("{}", l.attempts));
+                    row(
+                        "kept",
+                        format!("{} ({:.0}%)", l.accepted, l.success_rate() * 100.0),
+                    );
+                    row("step size", format!("{:.3}", l.sigma));
+                    row(
+                        "best fitness",
+                        if l.evaluated() {
+                            format!("{:.0}", l.best_fitness)
+                        } else {
+                            "-".into()
+                        },
+                    );
+                    row(
+                        "best lap",
+                        l.best_time.map_or("-".into(), |t| format!("{t:.2} s")),
+                    );
+                });
+        }
         heading(ui, "Sensors");
         for (i, &d) in car.sensors.iter().enumerate() {
             bar(
@@ -708,9 +813,14 @@ impl App {
                     .iter()
                     .map(|s| [s.generation as f64, s.crashed as f64])
                     .collect();
+                let unit = if self.cfg.race.mode == TrainingMode::Continuous {
+                    "epoch"
+                } else {
+                    "generation"
+                };
                 let h = (ui.available_height() - 24.0).max(60.0);
                 ui.columns(3, |cols| {
-                    cols[0].label(RichText::new("Fitness per generation").small());
+                    cols[0].label(RichText::new(format!("Fitness per {unit}")).small());
                     Plot::new("fitness")
                         .height(h)
                         .legend(Legend::default())
@@ -718,11 +828,11 @@ impl App {
                             p.line(Line::new("best", best).color(ORANGE));
                             p.line(Line::new("average", avg).color(BLUE));
                         });
-                    cols[1].label(RichText::new("Fastest lap per generation (s)").small());
+                    cols[1].label(RichText::new(format!("Fastest lap per {unit} (s)")).small());
                     Plot::new("laps").height(h).show(&mut cols[1], |p| {
                         p.line(Line::new("lap time", laps).color(Color32::LIGHT_GREEN));
                     });
-                    cols[2].label(RichText::new("Finished vs crashed per generation").small());
+                    cols[2].label(RichText::new(format!("Finished vs crashed per {unit}")).small());
                     Plot::new("outcomes")
                         .height(h)
                         .legend(Legend::default())

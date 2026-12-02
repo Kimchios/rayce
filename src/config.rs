@@ -59,9 +59,42 @@ impl Crossover {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrainingMode {
+    /// The whole population races, then is replaced at once.
+    Generational,
+    /// Every car is its own driver: it respawns the moment it dies and keeps trying to beat its own best.
+    Continuous,
+}
+
+impl TrainingMode {
+    pub const ALL: [TrainingMode; 2] = [TrainingMode::Continuous, TrainingMode::Generational];
+    pub fn label(self) -> &'static str {
+        match self {
+            TrainingMode::Generational => "Generational",
+            TrainingMode::Continuous => "Continuous",
+        }
+    }
+    pub fn blurb(self) -> &'static str {
+        match self {
+            TrainingMode::Generational => {
+                "Everyone races, dead cars wait, then the whole population is replaced by the next generation."
+            }
+            TrainingMode::Continuous => {
+                "Every car has its own brain and trains itself. It respawns the moment it dies and only keeps a change if it beat its own best. The weakest drivers get replaced by children of the best."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RaceCfg {
+    pub mode: TrainingMode,
+    /// When the cars have mastered the track, move them to a harder random one.
+    pub endless: bool,
+    /// Epochs without a meaningfully faster lap before a track counts as mastered.
+    pub endless_patience: u32,
     pub population: usize,
     pub seed: u64,
     /// Seconds of simulated time before a generation is cut off.
@@ -78,6 +111,9 @@ pub struct RaceCfg {
 impl Default for RaceCfg {
     fn default() -> Self {
         Self {
+            mode: TrainingMode::Continuous,
+            endless: true,
+            endless_patience: 25,
             population: 150,
             seed: 7,
             generation_time: 45.0,
@@ -158,6 +194,11 @@ pub struct EvoCfg {
     pub fresh_blood: f32,
     /// Boost mutation when the best fitness stalls for several generations.
     pub adaptive: bool,
+    /// Generational: how widely mutation strength varies between children. Each child's strength is
+    /// the base times a log-normal factor, so some children polish the line and some jump far.
+    pub mutation_spread: f32,
+    /// Continuous: fraction of the weakest drivers replaced by children of the best, once per epoch.
+    pub cull_fraction: f32,
 }
 
 impl Default for EvoCfg {
@@ -174,6 +215,8 @@ impl Default for EvoCfg {
             crossover_rate: 0.7,
             fresh_blood: 0.03,
             adaptive: true,
+            mutation_spread: 0.6,
+            cull_fraction: 0.15,
         }
     }
 }

@@ -8,6 +8,7 @@ mod config;
 mod editor;
 mod evolution;
 mod headless;
+mod ladder;
 mod math;
 mod panels;
 mod render;
@@ -31,6 +32,7 @@ OPTIONS:
     --config <file>        load settings from a JSON file
     --track <name>         preset name (oval, speedway, clover, bean, serpentine, grandprix)
                            or random:<seed>
+    --mode <name>          generational or continuous (default continuous)
     --pop <N>              population size
     --seed <N>             RNG seed
     --load <file>          seed the population from a saved brain
@@ -99,6 +101,17 @@ fn parse_args() -> Result<Args, String> {
             "--warmup" => a.warmup = num("--warmup", val("--warmup")?)? as usize,
             "--speed" => a.speed = num("--speed", val("--speed")?)? as f32,
             "--after" => a.after = num("--after", val("--after")?)? as f32,
+            "--mode" => {
+                a.cfg.race.mode = match val("--mode")?.to_lowercase().as_str() {
+                    "continuous" => config::TrainingMode::Continuous,
+                    "generational" => config::TrainingMode::Generational,
+                    other => {
+                        return Err(format!(
+                            "unknown mode {other:?} (generational or continuous)"
+                        ));
+                    }
+                }
+            }
             "--pop" => pop = Some(num("--pop", val("--pop")?)? as usize),
             "--seed" => seed = Some(num("--seed", val("--seed")?)? as u64),
             "--config" => a.cfg = Config::load(&val("--config")?)?,

@@ -3,7 +3,7 @@
 
 use crate::brain::Brain;
 use crate::config::{Config, Crossover, Selection};
-use crate::math::Vec2;
+use crate::math::{Vec2, gauss};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -27,6 +27,77 @@ pub struct Champion {
     pub generation: usize,
     /// Positions sampled every `TRAIL_DT` seconds; replayed as the ghost / racing line.
     pub trail: Vec<Vec2>,
+}
+
+/// How much a lineage's step size grows after an improvement and shrinks after a failure.
+/// These two are balanced so the step size settles where about one attempt in five succeeds
+/// (the classic 1/5 success rule).
+const SIGMA_GROW: f32 = 1.22;
+const SIGMA_SHRINK: f32 = 0.95;
+const SIGMA_MIN: f32 = 0.01;
+const SIGMA_MAX: f32 = 1.5;
+
+/// One car's private training state in continuous mode: its best brain so far, and how far it
+/// should step away from it on the next attempt.
+#[derive(Clone)]
+pub struct Lineage {
+    pub best: Brain,
+    /// Fitness of `best`. Negative infinity until `best` has been driven once.
+    pub best_fitness: f32,
+    pub best_time: Option<f32>,
+    /// This car's own mutation strength, adapted by the success rule above.
+    pub sigma: f32,
+    pub attempts: u32,
+    pub accepted: u32,
+}
+
+impl Lineage {
+    pub fn fresh(brain: Brain, sigma: f32) -> Lineage {
+        Lineage {
+            best: brain,
+            best_fitness: f32::NEG_INFINITY,
+            best_time: None,
+            sigma,
+            attempts: 0,
+            accepted: 0,
+        }
+    }
+
+    pub fn evaluated(&self) -> bool {
+        self.best_fitness.is_finite()
+    }
+
+    /// Forget how good `best` was (the track changed) but keep the brain and its step size.
+    pub fn invalidate(&mut self) {
+        self.best_fitness = f32::NEG_INFINITY;
+        self.best_time = None;
+        self.attempts = 0;
+        self.accepted = 0;
+    }
+
+    /// Record one finished attempt. Only a strictly better one replaces the best brain.
+    pub fn report(&mut self, brain: &Brain, fitness: f32, finish_time: Option<f32>) -> bool {
+        self.attempts += 1;
+        if fitness > self.best_fitness {
+            self.best = brain.clone();
+            self.best_fitness = fitness;
+            self.best_time = finish_time;
+            self.accepted += 1;
+            self.sigma = (self.sigma * SIGMA_GROW).min(SIGMA_MAX);
+            true
+        } else {
+            self.sigma = (self.sigma * SIGMA_SHRINK).max(SIGMA_MIN);
+            false
+        }
+    }
+
+    pub fn success_rate(&self) -> f32 {
+        if self.attempts == 0 {
+            0.0
+        } else {
+            self.accepted as f32 / self.attempts as f32
+        }
+    }
 }
 
 pub struct Evolution {
@@ -72,6 +143,67 @@ impl Evolution {
             pop.push(b);
         }
         pop
+    }
+
+    pub fn random_brain(&mut self, layers: &[usize]) -> Brain {
+        Brain::random(layers, &mut self.rng)
+    }
+
+    /// The brain a lineage drives next: its best brain nudged by its own step size. A lineage whose
+    /// best has never been driven just drives that brain as it is.
+    pub fn next_attempt(&mut self, lineage: &Lineage, cfg: &Config) -> Brain {
+        let mut brain = lineage.best.clone();
+        if lineage.evaluated() {
+            brain.mutate(cfg.evo.mutation_rate, lineage.sigma, &mut self.rng);
+        }
+        brain
+    }
+
+    /// Replace the weakest evaluated lineages with children of the strongest. Returns the indices
+    /// that were replaced so the caller can restart those cars.
+    pub fn cull(&mut self, lineages: &mut [Lineage], cfg: &Config) -> Vec<usize> {
+        let mut ranked: Vec<usize> = (0..lineages.len())
+            .filter(|&i| lineages[i].evaluated())
+            .collect();
+        ranked.sort_by(|&a, &b| {
+            lineages[b]
+                .best_fitness
+                .partial_cmp(&lineages[a].best_fitness)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let victims_n = (ranked.len() as f32 * cfg.evo.cull_fraction).round() as usize;
+        if ranked.len() < 4 || victims_n == 0 {
+            return Vec::new();
+        }
+        let keep = ranked.len() - victims_n;
+        let fitness: Vec<f32> = lineages.iter().map(|l| l.best_fitness).collect();
+        let layers = lineages[ranked[0]].best.layers.clone();
+        let victims: Vec<usize> = ranked[keep..].to_vec();
+        let e = &cfg.evo;
+        for &v in &victims {
+            let child = if self.rng.gen_range(0.0..1.0) < e.fresh_blood {
+                Brain::random(&layers, &mut self.rng)
+            } else {
+                let a = self.select(&ranked[..keep], &fitness, cfg);
+                let mut child = if e.crossover != Crossover::None
+                    && self.rng.gen_range(0.0..1.0) < e.crossover_rate
+                {
+                    let b = self.select(&ranked[..keep], &fitness, cfg);
+                    Brain::crossover(
+                        &lineages[a].best,
+                        &lineages[b].best,
+                        e.crossover,
+                        &mut self.rng,
+                    )
+                } else {
+                    lineages[a].best.clone()
+                };
+                child.mutate(e.mutation_rate, e.mutation_strength, &mut self.rng);
+                child
+            };
+            lineages[v] = Lineage::fresh(child, e.mutation_strength);
+        }
+        victims
     }
 
     pub fn clear_progress(&mut self) {
@@ -134,7 +266,14 @@ impl Evolution {
             } else {
                 brains[a].clone()
             };
-            child.mutate(e.mutation_rate, strength, &mut self.rng);
+            let scale = if e.mutation_spread > 0.0 {
+                (gauss(&mut self.rng) * e.mutation_spread)
+                    .exp()
+                    .clamp(0.1, 6.0)
+            } else {
+                1.0
+            };
+            child.mutate(e.mutation_rate, strength * scale, &mut self.rng);
             next.push(child);
         }
         let layers = brains[0].layers.clone();
