@@ -1,0 +1,6 @@
+/target
+
+# local runs
+/brains/
+/rayce.json
+.DS_Store

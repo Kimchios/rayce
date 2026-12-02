@@ -1,0 +1,521 @@
+//! The eframe application: frame loop, input handling and the central world view.
+
+use crate::brain::Brain;
+use crate::config::{Config, INPUT_EXTRA, TrackCfg};
+use crate::editor::Editor;
+use crate::render::{self, Scene};
+use crate::sim::{World, build_track};
+use crate::view::{CamMode, Camera, ViewOpts};
+use egui::{CentralPanel, Key, PointerButton, Sense};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Wall-clock budget for simulation steps inside one UI frame, so the window stays responsive.
+const FRAME_BUDGET: Duration = Duration::from_millis(12);
+const MAX_SPEED: f32 = 64.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Race,
+    Car,
+    Sensors,
+    Evolution,
+    Track,
+    View,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] = [
+        Tab::Race,
+        Tab::Car,
+        Tab::Sensors,
+        Tab::Evolution,
+        Tab::Track,
+        Tab::View,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Race => "Race",
+            Tab::Car => "Car",
+            Tab::Sensors => "Sensors",
+            Tab::Evolution => "Evolution",
+            Tab::Track => "Track",
+            Tab::View => "View",
+        }
+    }
+}
+
+pub struct Run {
+    pub paused: bool,
+    /// Simulated seconds per real second.
+    pub speed: f32,
+    /// Ignore `speed` and simulate as fast as the frame budget allows.
+    pub turbo: bool,
+    pub accum: f32,
+    pub step_once: bool,
+    /// Smoothed fixed steps per real second.
+    pub sps: f32,
+}
+
+pub struct Shot {
+    pub path: String,
+    pub after: Duration,
+    pub requested: bool,
+}
+
+pub struct LaunchOpts {
+    pub dev: bool,
+    pub editor: bool,
+    pub speed: f32,
+    pub turbo: bool,
+    pub shot: Option<(String, f32)>,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub world: World,
+    /// Track settings the running world was built from; differs while the user is mid-edit.
+    pub applied_track: TrackCfg,
+    pub track_error: Option<String>,
+    pub view: ViewOpts,
+    pub cam: Camera,
+    pub run: Run,
+    pub selected: Option<usize>,
+    pub follow_leader: bool,
+    pub dev: bool,
+    pub tab: Tab,
+    pub editor: Editor,
+    pub toast: Option<(String, Instant)>,
+    pub brain_files: Vec<String>,
+    pub track_files: Vec<String>,
+    pub frame_ms: f32,
+    fit_once: bool,
+    started: Instant,
+    shot: Option<Shot>,
+}
+
+pub fn run_gui(cfg: Config, world: World, opts: LaunchOpts) -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Rayce")
+            .with_inner_size([1600.0, 950.0])
+            .with_min_inner_size([960.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Rayce",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, world, opts)))),
+    )
+    .map_err(|e| e.to_string())
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: Config, world: World, opts: LaunchOpts) -> App {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.global_style_mut(|s| {
+            s.spacing.slider_width = 150.0;
+            s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        });
+        let mut app = App {
+            applied_track: cfg.track.clone(),
+            cfg,
+            world,
+            track_error: None,
+            view: ViewOpts::default(),
+            cam: Camera::default(),
+            run: Run {
+                paused: false,
+                speed: opts.speed.clamp(0.1, MAX_SPEED),
+                turbo: opts.turbo,
+                accum: 0.0,
+                step_once: false,
+                sps: 0.0,
+            },
+            selected: None,
+            follow_leader: true,
+            dev: opts.dev,
+            tab: Tab::Race,
+            editor: Editor::default(),
+            toast: None,
+            brain_files: crate::editor::list_json("brains"),
+            track_files: crate::editor::list_json(crate::editor::TRACK_DIR),
+            frame_ms: 16.0,
+            fit_once: false,
+            started: Instant::now(),
+            shot: opts.shot.map(|(path, secs)| Shot {
+                path,
+                after: Duration::from_secs_f32(secs),
+                requested: false,
+            }),
+        };
+        if opts.editor {
+            app.open_editor();
+        }
+        app
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn selected_car(&self) -> Option<&crate::car::Car> {
+        self.selected.and_then(|i| self.world.cars.get(i))
+    }
+
+    /// True when the network the cars run no longer matches the sensor/hidden settings.
+    pub fn shape_dirty(&self) -> bool {
+        self.world
+            .cars
+            .first()
+            .is_some_and(|c| c.brain.layers != self.cfg.layers())
+    }
+
+    pub fn load_brain(&mut self, path: &str) {
+        match Brain::load(path) {
+            Ok(b) => {
+                self.cfg.sensors.rays = b.layers[0].saturating_sub(INPUT_EXTRA).max(1);
+                self.cfg.evo.hidden = b.layers[1..b.layers.len() - 1].to_vec();
+                self.world.seed_with(&b, &self.cfg);
+                self.toast(format!("loaded {path}"));
+            }
+            Err(e) => self.toast(format!("could not load brain: {e}")),
+        }
+    }
+
+    pub fn save_brain(&mut self, brain: &Brain, tag: &str) {
+        let _ = std::fs::create_dir_all("brains");
+        let name: String = self
+            .world
+            .track
+            .name
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let path = format!("brains/{name}-{tag}-g{}.json", self.world.evo.generation);
+        match brain.save(&path) {
+            Ok(()) => {
+                self.brain_files = crate::editor::list_json("brains");
+                self.toast(format!("saved {path}"));
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
+    fn advance(&mut self, dt: f32) {
+        let started = Instant::now();
+        let mut steps = 0u32;
+        let run = &mut self.run;
+        if self.editor.active {
+            // the road is being edited; the world is frozen until the user is done
+        } else if run.paused {
+            if std::mem::take(&mut run.step_once) {
+                self.world.step(&self.cfg);
+                steps = 1;
+            }
+        } else if run.turbo {
+            while started.elapsed() < FRAME_BUDGET {
+                self.world.step(&self.cfg);
+                steps += 1;
+            }
+        } else {
+            run.accum += dt * 60.0 * run.speed;
+            let want = run.accum.floor();
+            run.accum -= want;
+            for _ in 0..want as u32 {
+                self.world.step(&self.cfg);
+                steps += 1;
+                if started.elapsed() > FRAME_BUDGET {
+                    run.accum = 0.0; // can't keep up; drop the backlog instead of spiralling
+                    break;
+                }
+            }
+        }
+        run.sps += (steps as f32 / dt.max(1e-3) - run.sps) * 0.1;
+    }
+
+    /// Rebuild the track once the user has let go of the mouse after changing track settings.
+    fn sync_track(&mut self, ctx: &egui::Context) {
+        if self.cfg.track == self.applied_track || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.applied_track = self.cfg.track.clone();
+        match build_track(&self.cfg) {
+            Ok(track) => {
+                self.world.set_track(track);
+                self.track_error = None;
+            }
+            Err(e) => self.track_error = Some(e),
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (space, f1, restart, turbo, fit, step) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::F1),
+                i.key_pressed(Key::R),
+                i.key_pressed(Key::T),
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::Period),
+            )
+        });
+        if space {
+            self.run.paused = !self.run.paused;
+        }
+        if f1 {
+            self.dev = !self.dev;
+        }
+        if restart {
+            self.world.restart_generation();
+        }
+        if turbo {
+            self.run.turbo = !self.run.turbo;
+        }
+        if fit {
+            self.cam.mode = CamMode::Fit;
+        }
+        if step && self.run.paused {
+            self.run.step_once = true;
+        }
+    }
+
+    fn screenshot_tick(&mut self, ctx: &egui::Context) {
+        let Some(shot) = self.shot.as_mut() else {
+            return;
+        };
+        if shot.requested || self.started.elapsed() < shot.after {
+            return;
+        }
+        shot.requested = true;
+        let path = shot.path.clone();
+        println!(
+            "frame {:.1} ms ({:.0} fps), {:.0} sim steps/s, turbo {}",
+            self.frame_ms,
+            1000.0 / self.frame_ms,
+            self.run.sps,
+            self.run.turbo
+        );
+        ctx.request_screenshot(move |img: Arc<egui::ColorImage>| {
+            let [w, h] = img.resolution();
+            let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
+            match image::save_buffer(&path, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                Ok(()) => println!("saved screenshot to {path}"),
+                Err(e) => eprintln!("screenshot failed: {e}"),
+            }
+            std::process::exit(0);
+        });
+    }
+
+    pub fn open_editor(&mut self) {
+        let points = match &self.cfg.track.kind {
+            crate::config::TrackKind::Custom(p) => p.clone(),
+            _ => self.world.track.control.clone(),
+        };
+        self.editor.open(points, self.cfg.track.width);
+        self.tab = Tab::Track;
+        self.fit_once = true;
+    }
+
+    fn world_input(&mut self, resp: &egui::Response, rect: egui::Rect) {
+        if let (true, Some(hover)) = (resp.hovered(), resp.hover_pos()) {
+            let scroll = resp.ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                self.cam.zoom_at(rect, hover, (scroll * 0.0022).exp());
+            }
+        }
+        let panning = resp.dragged_by(PointerButton::Middle);
+
+        if self.editor.active {
+            let cam = self.cam;
+            self.editor.hovered = resp
+                .hover_pos()
+                .and_then(|p| self.editor.handle_at(&cam, rect, p));
+            if resp.drag_started_by(PointerButton::Primary) {
+                self.editor.drag = resp
+                    .interact_pointer_pos()
+                    .and_then(|p| self.editor.handle_at(&cam, rect, p));
+            }
+            match (self.editor.drag, resp.interact_pointer_pos()) {
+                (Some(i), Some(p)) if resp.dragged() => {
+                    self.editor.points[i] = cam.to_world(rect, p);
+                    self.editor.revalidate(self.cfg.track.width);
+                }
+                (None, _) if panning || resp.dragged_by(PointerButton::Primary) => {
+                    self.cam.pan(resp.drag_delta())
+                }
+                _ => {}
+            }
+            if resp.drag_stopped() {
+                self.editor.drag = None;
+            }
+            if let (true, None, Some(p)) = (
+                resp.clicked_by(PointerButton::Primary),
+                self.editor.hovered,
+                resp.interact_pointer_pos(),
+            ) {
+                self.editor.insert_near(cam.to_world(rect, p));
+                self.editor.revalidate(self.cfg.track.width);
+            }
+            if let (true, Some(i)) = (resp.secondary_clicked(), self.editor.hovered) {
+                self.editor.remove(i);
+                self.editor.revalidate(self.cfg.track.width);
+            }
+            return;
+        }
+
+        if panning || resp.dragged_by(PointerButton::Primary) {
+            self.cam.pan(resp.drag_delta());
+        }
+        if let (true, Some(p)) = (resp.clicked(), resp.interact_pointer_pos()) {
+            let cam = self.cam;
+            let nearest = self
+                .world
+                .cars
+                .iter()
+                .map(|c| (c.id, cam.to_screen(rect, c.pos).distance(p)))
+                .filter(|&(_, d)| d < 20.0)
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some((id, _)) = nearest {
+                self.selected = Some(id);
+                self.follow_leader = false;
+            }
+        }
+    }
+
+    fn world_view(&mut self, ui: &mut egui::Ui, dt: f32) {
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        let painter = painter.with_clip_rect(rect);
+        self.world_input(&resp, rect);
+
+        if self.follow_leader && !self.editor.active {
+            self.selected = self.world.leader();
+        }
+        let follow = self.selected_car().map(|c| c.pos);
+        let track = match (&self.editor.preview, self.editor.active) {
+            (Some(t), true) => t,
+            _ => &self.world.track,
+        };
+        if std::mem::take(&mut self.fit_once) {
+            let mode = self.cam.mode;
+            self.cam.mode = CamMode::Fit;
+            self.cam.update(rect, track, None, dt);
+            self.cam.mode = if mode == CamMode::Follow {
+                CamMode::Follow
+            } else {
+                CamMode::Free
+            };
+        } else {
+            self.cam.update(rect, track, follow, dt);
+        }
+
+        let scene = Scene {
+            painter: &painter,
+            rect,
+            cam: self.cam,
+        };
+        render::draw_background(&scene, self.dev);
+        render::draw_track(&scene, track, &self.view);
+
+        if self.editor.active {
+            render::draw_editor_points(
+                &scene,
+                &self.editor.points,
+                self.editor.hovered,
+                self.editor.error.is_some(),
+            );
+            let mut lines = vec![
+                "TRACK EDITOR".to_string(),
+                "click: add point   drag: move   right-click: delete".to_string(),
+            ];
+            if let Some(e) = &self.editor.error {
+                lines.push(format!("invalid: {e}"));
+            }
+            render::draw_hud(&scene, &lines);
+            return;
+        }
+
+        if self.view.racing_line {
+            render::draw_racing_line(&scene, &self.world, &self.cfg);
+        }
+        if self.view.ghost {
+            render::draw_ghost(&scene, &self.world, &self.cfg);
+        }
+        if self.view.trail
+            && let Some(car) = self.selected_car()
+        {
+            render::draw_trail(&scene, car);
+        }
+        render::draw_cars(&scene, &self.world, &self.cfg, &self.view, self.selected);
+        render::draw_sensors(&scene, &self.world, &self.cfg, &self.view, self.selected);
+        if self.view.labels {
+            render::draw_labels(&scene, &self.world);
+        }
+        if self.dev
+            && let Some(car) = self.selected_car().filter(|c| c.is_alive())
+        {
+            render::draw_dev_overlay(&scene, &self.world, &self.cfg, &self.view, car);
+        }
+        if self.view.hud {
+            render::draw_hud(&scene, &self.hud_lines());
+        }
+    }
+
+    fn hud_lines(&self) -> Vec<String> {
+        let w = &self.world;
+        let best = w.evo.best_ever.as_ref().map_or("-".to_string(), |c| {
+            let lap = c
+                .lap_time
+                .map_or("no lap yet".to_string(), |t| format!("{t:.2}s lap"));
+            format!("{:.0} ({lap}, gen {})", c.fitness, c.generation)
+        });
+        vec![
+            format!(
+                "generation {}   t {:.1}/{:.0}s   alive {}/{}",
+                w.evo.generation,
+                w.time,
+                self.cfg.race.generation_time,
+                w.alive_count(),
+                w.cars.len()
+            ),
+            format!("best {best}"),
+            format!(
+                "{} | {:.0}u | {} rays | {:.0} steps/s{}",
+                w.track.name,
+                w.track.length,
+                w.rays,
+                self.run.sps,
+                if self.run.paused { " | PAUSED" } else { "" }
+            ),
+        ]
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+        self.frame_ms += (dt * 1000.0 - self.frame_ms) * 0.05;
+
+        self.shortcuts(&ctx);
+        self.advance(dt);
+        self.sync_track(&ctx);
+
+        self.top_bar(ui);
+        if self.view.plots {
+            self.bottom_panel(ui);
+        }
+        self.left_panel(ui);
+        if self.dev {
+            self.right_panel(ui);
+        }
+        CentralPanel::no_frame().show(ui, |ui| self.world_view(ui, dt));
+
+        self.screenshot_tick(&ctx);
+        ctx.request_repaint();
+    }
+}
