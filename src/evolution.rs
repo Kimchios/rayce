@@ -49,6 +49,8 @@ pub struct Lineage {
     pub sigma: f32,
     pub attempts: u32,
     pub accepted: u32,
+    /// Attempts since the last improvement. A long dry spell means this driver is stuck.
+    pub dry: u32,
 }
 
 impl Lineage {
@@ -60,6 +62,7 @@ impl Lineage {
             sigma,
             attempts: 0,
             accepted: 0,
+            dry: 0,
         }
     }
 
@@ -73,6 +76,7 @@ impl Lineage {
         self.best_time = None;
         self.attempts = 0;
         self.accepted = 0;
+        self.dry = 0;
     }
 
     /// Record one finished attempt. Only a strictly better one replaces the best brain.
@@ -83,9 +87,11 @@ impl Lineage {
             self.best_fitness = fitness;
             self.best_time = finish_time;
             self.accepted += 1;
+            self.dry = 0;
             self.sigma = (self.sigma * SIGMA_GROW).min(SIGMA_MAX);
             true
         } else {
+            self.dry = self.dry.saturating_add(1);
             self.sigma = (self.sigma * SIGMA_SHRINK).max(SIGMA_MIN);
             false
         }
@@ -152,11 +158,32 @@ impl Evolution {
     /// The brain a lineage drives next: its best brain nudged by its own step size. A lineage whose
     /// best has never been driven just drives that brain as it is.
     pub fn next_attempt(&mut self, lineage: &Lineage, cfg: &Config) -> Brain {
-        let mut brain = lineage.best.clone();
         if lineage.evaluated() {
-            brain.mutate(cfg.evo.mutation_rate, lineage.sigma, &mut self.rng);
+            self.tweak(&lineage.best, lineage.sigma, cfg)
+        } else {
+            lineage.best.clone()
         }
-        brain
+    }
+
+    /// A copy of `brain` with a handful of weights nudged by about `sigma`.
+    fn tweak(&mut self, brain: &Brain, sigma: f32, cfg: &Config) -> Brain {
+        let rate = if cfg.evo.multiscale {
+            self.tweak_rate(brain.weights.len(), cfg.evo.mutation_rate)
+        } else {
+            cfg.evo.mutation_rate
+        };
+        let mut copy = brain.clone();
+        copy.mutate(rate, sigma, &mut self.rng);
+        copy
+    }
+
+    /// How many weights one attempt touches, as a share of all weights. Log-uniform between "about
+    /// two weights" and `max_rate`: most attempts are small tweaks that keep a tuned driver
+    /// driving, a few are big jumps that can escape a rut.
+    fn tweak_rate(&mut self, weights: usize, max_rate: f32) -> f32 {
+        let min_rate = (2.0 / weights.max(1) as f32).min(max_rate);
+        let u: f32 = self.rng.gen_range(0.0..1.0);
+        min_rate * (max_rate / min_rate).powf(u)
     }
 
     /// Replace the weakest evaluated lineages with children of the strongest. Returns the indices
@@ -178,8 +205,14 @@ impl Evolution {
         let keep = ranked.len() - victims_n;
         let fitness: Vec<f32> = lineages.iter().map(|l| l.best_fitness).collect();
         let layers = lineages[ranked[0]].best.layers.clone();
-        let victims: Vec<usize> = ranked[keep..].to_vec();
         let e = &cfg.evo;
+        // Only drivers that are both near the bottom and stuck get replaced. With
+        // `dry_attempts` at 0 every bottom driver goes, stuck or not.
+        let victims: Vec<usize> = ranked[keep..]
+            .iter()
+            .copied()
+            .filter(|&v| lineages[v].dry >= e.dry_attempts)
+            .collect();
         for &v in &victims {
             let child = if self.rng.gen_range(0.0..1.0) < e.fresh_blood {
                 Brain::random(&layers, &mut self.rng)
@@ -198,7 +231,13 @@ impl Evolution {
                 } else {
                     lineages[a].best.clone()
                 };
-                child.mutate(e.mutation_rate, e.mutation_strength, &mut self.rng);
+                if e.gentle_children {
+                    // a near-copy of a good driver: it starts out able to finish
+                    let sigma = lineages[a].sigma.min(e.mutation_strength);
+                    child = self.tweak(&child, sigma, cfg);
+                } else {
+                    child.mutate(e.mutation_rate, e.mutation_strength, &mut self.rng);
+                }
                 child
             };
             lineages[v] = Lineage::fresh(child, e.mutation_strength);
@@ -338,6 +377,89 @@ mod tests {
             assert_eq!(next[1], pop[38]);
             assert_eq!(next[2], pop[37]);
         }
+    }
+
+    fn evaluated_lineages(evo: &mut Evolution, cfg: &Config, n: usize) -> Vec<Lineage> {
+        let brains = evo.random_population(&cfg.layers(), n);
+        brains
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let mut l = Lineage::fresh(b.clone(), 0.3);
+                l.report(&b, 100.0 + i as f32, None);
+                l
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_weak_and_stuck_drivers_are_replaced() {
+        let mut cfg = Config::default();
+        cfg.evo.cull_fraction = 0.3; // bottom 3 of 10 are candidates
+        cfg.evo.dry_attempts = 20;
+        let mut evo = Evolution::new(1);
+        let mut lineages = evaluated_lineages(&mut evo, &cfg, 10);
+        // lineages 0, 1, 2 are the weakest. 0 and 1 are stuck, 2 is still improving.
+        lineages[0].dry = 50;
+        lineages[1].dry = 20;
+        lineages[2].dry = 3;
+        lineages[9].dry = 500; // best driver, long dry spell: must never be replaced
+        let before: Vec<Brain> = lineages.iter().map(|l| l.best.clone()).collect();
+        let mut replaced = evo.cull(&mut lineages, &cfg);
+        replaced.sort();
+        assert_eq!(replaced, vec![0, 1]);
+        for i in 2..10 {
+            assert_eq!(
+                lineages[i].best, before[i],
+                "driver {i} should be untouched"
+            );
+        }
+        assert!(
+            !lineages[0].evaluated(),
+            "a replaced driver starts unevaluated"
+        );
+    }
+
+    #[test]
+    fn with_dry_attempts_off_every_bottom_driver_is_replaced() {
+        let mut cfg = Config::default();
+        cfg.evo.cull_fraction = 0.3;
+        cfg.evo.dry_attempts = 0;
+        let mut evo = Evolution::new(2);
+        let mut lineages = evaluated_lineages(&mut evo, &cfg, 10);
+        assert_eq!(evo.cull(&mut lineages, &cfg).len(), 3);
+    }
+
+    #[test]
+    fn multiscale_tweaks_are_mostly_small_and_sometimes_large() {
+        let mut cfg = Config::default();
+        let mut evo = Evolution::new(3);
+        let brain = evo.random_population(&cfg.layers(), 1).remove(0);
+        let mut lineage = Lineage::fresh(brain.clone(), 0.3);
+        lineage.report(&brain, 10.0, None);
+        let changed = |evo: &mut Evolution, cfg: &Config| {
+            let b = evo.next_attempt(&lineage, cfg);
+            b.weights
+                .iter()
+                .zip(&brain.weights)
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        cfg.evo.multiscale = true;
+        let counts: Vec<usize> = (0..400).map(|_| changed(&mut evo, &cfg)).collect();
+        let small = counts.iter().filter(|&&c| c <= 6).count();
+        assert!(small > 100, "expected many tiny tweaks, got {small}/400");
+        // 12% of 206 weights is about 25, so the largest jumps should get well past a dozen
+        assert!(
+            counts.iter().any(|&c| c > 12),
+            "expected some big jumps too"
+        );
+        cfg.evo.multiscale = false;
+        let flat: Vec<usize> = (0..200).map(|_| changed(&mut evo, &cfg)).collect();
+        assert!(
+            flat.iter().filter(|&&c| c <= 6).count() < 10,
+            "without multiscale tweaks are uniformly big"
+        );
     }
 
     #[test]

@@ -17,6 +17,15 @@ const ORANGE: Color32 = Color32::from_rgb(255, 160, 60);
 const BLUE: Color32 = Color32::from_rgb(80, 150, 255);
 const NODE_OFF: Color32 = Color32::from_rgb(50, 54, 64);
 
+/// A slider whose number box accepts any value, not just ones inside the slider's range.
+/// `Config::sanitize` is what actually bounds the settings.
+fn free_slider<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> Slider<'_> {
+    Slider::new(value, range).clamping(egui::SliderClamping::Never)
+}
+
 fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(text).strong());
@@ -58,7 +67,7 @@ impl App {
                 ui.separator();
                 ui.add_enabled(
                     !self.run.turbo,
-                    Slider::new(&mut self.run.speed, 0.1..=64.0)
+                    free_slider(&mut self.run.speed, 0.1..=256.0)
                         .logarithmic(true)
                         .text("speed")
                         .suffix("x"),
@@ -152,7 +161,7 @@ impl App {
         );
         ui.add_enabled(
             self.cfg.race.endless,
-            Slider::new(&mut self.cfg.race.endless_patience, 5..=300)
+            free_slider(&mut self.cfg.race.endless_patience, 5..=1000)
                 .text("epochs without a faster lap"),
         );
         note(
@@ -171,7 +180,7 @@ impl App {
         let r = &mut self.cfg.race;
         heading(ui, "Population");
         ui.add(
-            Slider::new(&mut r.population, 10..=3000)
+            free_slider(&mut r.population, 2..=5000)
                 .logarithmic(true)
                 .text("cars"),
         );
@@ -184,7 +193,7 @@ impl App {
             },
         );
         ui.add(
-            Slider::new(&mut r.generation_time, 5.0..=300.0)
+            free_slider(&mut r.generation_time, 5.0..=600.0)
                 .suffix(" s")
                 .text(if continuous {
                     "time limit per attempt"
@@ -193,12 +202,12 @@ impl App {
                 }),
         );
         ui.add(
-            Slider::new(&mut r.stagnation_time, 0.0..=30.0)
+            free_slider(&mut r.stagnation_time, 0.0..=60.0)
                 .suffix(" s")
                 .text("stall timeout"),
         )
         .on_hover_text("Cars that stop making progress for this long are removed. 0 disables.");
-        ui.add(Slider::new(&mut r.laps, 1..=10).text("laps to finish"));
+        ui.add(free_slider(&mut r.laps, 1..=20).text("laps to finish"));
         let mut reseed = false;
         ui.horizontal(|ui| {
             ui.label("seed");
@@ -212,9 +221,9 @@ impl App {
 
         heading(ui, "Fitness");
         let r = &mut self.cfg.race;
-        ui.add(Slider::new(&mut r.finish_bonus, 0.0..=3.0).text("finish bonus"))
+        ui.add(free_slider(&mut r.finish_bonus, 0.0..=10.0).text("finish bonus"))
             .on_hover_text("Added once a car completes the race, as a multiple of track length.");
-        ui.add(Slider::new(&mut r.speed_bonus, 0.0..=6.0).text("speed bonus"))
+        ui.add(free_slider(&mut r.speed_bonus, 0.0..=20.0).text("speed bonus"))
             .on_hover_text("Extra reward for finishing earlier: scales with the time left. Higher = fastest line wins harder.");
 
         heading(ui, "Files");
@@ -226,15 +235,22 @@ impl App {
                 }
             }
             if ui.button("Load config").clicked() {
-                match Config::load("rayce.json") {
-                    Ok(c) => {
-                        self.cfg = c;
-                        self.toast("loaded rayce.json");
-                    }
-                    Err(e) => self.toast(e),
-                }
+                self.load_config_file("rayce.json");
             }
         });
+        let mut preset = None;
+        ComboBox::from_id_salt("load_preset")
+            .selected_text("Load preset config...")
+            .show_ui(ui, |ui| {
+                for f in &self.config_files {
+                    if ui.selectable_label(false, f).clicked() {
+                        preset = Some(f.clone());
+                    }
+                }
+            });
+        if let Some(f) = preset {
+            self.load_config_file(&f);
+        }
         let champ = self.world.evo.best_ever.as_ref().map(|c| c.brain.clone());
         ui.horizontal(|ui| {
             if ui
@@ -244,8 +260,9 @@ impl App {
             {
                 self.save_brain(b, "best");
             }
-            if ui.button("Refresh list").clicked() {
+            if ui.button("Refresh lists").clicked() {
                 self.brain_files = list_json("brains");
+                self.config_files = list_json("configs");
             }
         });
         let mut pick = None;
@@ -266,22 +283,22 @@ impl App {
     fn tab_car(&mut self, ui: &mut Ui) {
         let c = &mut self.cfg.car;
         heading(ui, "Performance");
-        ui.add(Slider::new(&mut c.max_speed, 80.0..=900.0).text("top speed"));
-        ui.add(Slider::new(&mut c.accel, 40.0..=900.0).text("acceleration"));
-        ui.add(Slider::new(&mut c.brake, 40.0..=1500.0).text("braking"));
+        ui.add(free_slider(&mut c.max_speed, 80.0..=2000.0).text("top speed"));
+        ui.add(free_slider(&mut c.accel, 40.0..=2000.0).text("acceleration"));
+        ui.add(free_slider(&mut c.brake, 40.0..=4000.0).text("braking"));
         heading(ui, "Handling");
-        ui.add(Slider::new(&mut c.turn_rate, 0.4..=6.0).text("turn rate"));
+        ui.add(free_slider(&mut c.turn_rate, 0.4..=12.0).text("turn rate"));
         ui.add(
-            Slider::new(&mut c.grip, 0.5..=30.0)
+            free_slider(&mut c.grip, 0.5..=100.0)
                 .logarithmic(true)
                 .text("grip"),
         )
         .on_hover_text("How fast sideways velocity is killed. Low = drifty, high = on rails.");
-        ui.add(Slider::new(&mut c.response, 2.0..=40.0).text("input response"))
+        ui.add(free_slider(&mut c.response, 2.0..=100.0).text("input response"))
             .on_hover_text("How quickly steering and throttle follow the network's output.");
         heading(ui, "Body");
-        ui.add(Slider::new(&mut c.length, 12.0..=70.0).text("length"));
-        ui.add(Slider::new(&mut c.width, 6.0..=36.0).text("width"));
+        ui.add(free_slider(&mut c.length, 12.0..=120.0).text("length"));
+        ui.add(free_slider(&mut c.width, 6.0..=60.0).text("width"));
         note(ui, "Collision uses a circle of 30% of the car length.");
         ui.add_space(6.0);
         if ui.button("Reset to defaults").clicked() {
@@ -292,7 +309,7 @@ impl App {
     fn tab_sensors(&mut self, ui: &mut Ui) {
         let s = &mut self.cfg.sensors;
         heading(ui, "Ray sensors");
-        ui.add(Slider::new(&mut s.rays, 1..=31).text("rays"));
+        ui.add(free_slider(&mut s.rays, 1..=200).text("rays"));
         if self.shape_dirty() {
             ui.label(
                 RichText::new(
@@ -303,11 +320,11 @@ impl App {
         }
         let s = &mut self.cfg.sensors;
         ui.add(
-            Slider::new(&mut s.fov_deg, 20.0..=360.0)
+            free_slider(&mut s.fov_deg, 20.0..=360.0)
                 .suffix(" deg")
                 .text("field of view"),
         );
-        ui.add(Slider::new(&mut s.range, 60.0..=800.0).text("range"));
+        ui.add(free_slider(&mut s.range, 60.0..=2000.0).text("range"));
         note(
             ui,
             "Inputs to the network: one distance per ray, plus forward speed and sideways slip.",
@@ -324,7 +341,11 @@ impl App {
         for (i, h) in self.cfg.evo.hidden.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(format!("hidden layer {}", i + 1));
-                ui.add(DragValue::new(h).range(1..=128).suffix(" neurons"));
+                ui.add(
+                    DragValue::new(h)
+                        .range(1..=crate::config::limits::MAX_NEURONS)
+                        .suffix(" neurons"),
+                );
                 if ui.small_button("remove").clicked() {
                     remove = Some(i);
                 }
@@ -335,7 +356,7 @@ impl App {
         }
         if ui
             .add_enabled(
-                self.cfg.evo.hidden.len() < 6,
+                self.cfg.evo.hidden.len() < crate::config::limits::MAX_HIDDEN_LAYERS,
                 Button::new("Add hidden layer"),
             )
             .clicked()
@@ -378,18 +399,18 @@ impl App {
             });
         match e.selection {
             Selection::Tournament => {
-                ui.add(Slider::new(&mut e.tournament_size, 1..=30).text("tournament size"));
+                ui.add(free_slider(&mut e.tournament_size, 1..=100).text("tournament size"));
             }
             Selection::Truncation => {
-                ui.add(Slider::new(&mut e.truncation_frac, 0.02..=1.0).text("top fraction"));
+                ui.add(free_slider(&mut e.truncation_frac, 0.02..=1.0).text("top fraction"));
             }
             Selection::RankRoulette => {}
         }
         ui.add_enabled(
             !continuous,
-            Slider::new(&mut e.elitism, 0..=50).text("elites kept"),
+            free_slider(&mut e.elitism, 0..=200).text("elites kept"),
         );
-        ui.add(Slider::new(&mut e.fresh_blood, 0.0..=0.5).text("fresh random brains"));
+        ui.add(free_slider(&mut e.fresh_blood, 0.0..=1.0).text("fresh random brains"));
 
         heading(ui, "Crossover");
         ComboBox::from_id_salt("crossover")
@@ -401,17 +422,17 @@ impl App {
             });
         ui.add_enabled(
             e.crossover != Crossover::None,
-            Slider::new(&mut e.crossover_rate, 0.0..=1.0).text("crossover rate"),
+            free_slider(&mut e.crossover_rate, 0.0..=1.0).text("crossover rate"),
         );
 
         heading(ui, "Mutation");
-        ui.add(Slider::new(&mut e.mutation_rate, 0.0..=1.0).text("rate"))
+        ui.add(free_slider(&mut e.mutation_rate, 0.0..=1.0).text("rate"))
             .on_hover_text("Chance each weight is perturbed.");
-        ui.add(Slider::new(&mut e.mutation_strength, 0.0..=2.0).text("strength"))
+        ui.add(free_slider(&mut e.mutation_strength, 0.0..=5.0).text("strength"))
             .on_hover_text("Standard deviation of the perturbation.");
         ui.add_enabled(
             !continuous,
-            Slider::new(&mut e.mutation_spread, 0.0..=1.5).text("strength spread"),
+            free_slider(&mut e.mutation_spread, 0.0..=1.5).text("strength spread"),
         )
         .on_hover_text("Generational: each child gets the base strength times a random factor, so some children polish the line and some jump far.");
         ui.add_enabled(
@@ -422,7 +443,20 @@ impl App {
             ),
         );
         if continuous {
-            ui.add(Slider::new(&mut e.cull_fraction, 0.0..=0.6).text("replace weakest per epoch"))
+            ui.checkbox(&mut e.multiscale, "Mostly tiny tweaks, sometimes big jumps")
+                .on_hover_text("Each attempt changes a random number of weights, from about two up to the mutation rate. Tiny tweaks keep a tuned driver driving; big ones escape ruts.");
+            ui.checkbox(
+                &mut e.gentle_children,
+                "Replacements start as near-copies of good drivers",
+            )
+            .on_hover_text(
+                "Off: replacements are heavy mutants of good drivers and mostly crash at first.",
+            );
+            ui.add(
+                free_slider(&mut e.dry_attempts, 0..=1000).text("attempts stuck before replacing"),
+            )
+            .on_hover_text("A weak driver is only replaced after this many attempts in a row without improving. 0 replaces the weak group every epoch.");
+            ui.add(free_slider(&mut e.cull_fraction, 0.0..=1.0).text("weak group size"))
                 .on_hover_text("Once per epoch this share of the worst drivers is replaced by children of the best.");
         } else {
             note(
@@ -480,13 +514,13 @@ impl App {
                             .map_or(1, |d| u64::from(d.subsec_nanos()));
                     }
                 });
-                ui.add(Slider::new(complexity, 0.2..=3.0).text("complexity"));
+                ui.add(free_slider(complexity, 0.2..=3.0).text("complexity"));
             }
             TrackKind::Custom(pts) => {
                 note(ui, &format!("custom track, {} control points", pts.len()))
             }
         }
-        ui.add(Slider::new(&mut self.cfg.track.width, 50.0..=240.0).text("road width"));
+        ui.add(free_slider(&mut self.cfg.track.width, 50.0..=600.0).text("road width"));
         note(
             ui,
             "Track changes apply when you release the mouse. Evolved brains are kept.",

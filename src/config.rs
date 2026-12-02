@@ -169,7 +169,7 @@ pub struct SensorCfg {
 impl Default for SensorCfg {
     fn default() -> Self {
         Self {
-            rays: 7,
+            rays: 31,
             fov_deg: 180.0,
             range: 260.0,
         }
@@ -199,6 +199,14 @@ pub struct EvoCfg {
     pub mutation_spread: f32,
     /// Continuous: fraction of the weakest drivers replaced by children of the best, once per epoch.
     pub cull_fraction: f32,
+    /// Continuous: vary how many weights each attempt changes, so most attempts are small tweaks.
+    pub multiscale: bool,
+    /// Continuous: replacement drivers start as near-copies of a good driver instead of heavy
+    /// mutants, so they can finish from their first attempt.
+    pub gentle_children: bool,
+    /// Continuous: a driver in the weak group is only replaced after this many attempts in a row
+    /// without improving. 0 replaces the weak group every epoch regardless.
+    pub dry_attempts: u32,
 }
 
 impl Default for EvoCfg {
@@ -216,7 +224,10 @@ impl Default for EvoCfg {
             fresh_blood: 0.03,
             adaptive: true,
             mutation_spread: 0.6,
-            cull_fraction: 0.15,
+            cull_fraction: 0.3,
+            multiscale: true,
+            gentle_children: true,
+            dry_attempts: 8,
         }
     }
 }
@@ -258,7 +269,55 @@ impl Config {
 
     pub fn load(path: &str) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))
+        let mut cfg: Config = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    /// Clamp every setting to a range where the simulation still works. The UI lets you type
+    /// values far past the sliders, so this is the one place that decides what is too much.
+    pub fn sanitize(&mut self) {
+        let r = &mut self.race;
+        r.population = r.population.clamp(2, limits::MAX_CARS);
+        r.generation_time = r.generation_time.clamp(1.0, 36_000.0);
+        r.stagnation_time = r.stagnation_time.clamp(0.0, 3_600.0);
+        r.laps = r.laps.clamp(1, 1_000);
+        r.finish_bonus = r.finish_bonus.clamp(0.0, 100.0);
+        r.speed_bonus = r.speed_bonus.clamp(0.0, 100.0);
+        r.endless_patience = r.endless_patience.clamp(1, 100_000);
+
+        let c = &mut self.car;
+        c.max_speed = c.max_speed.clamp(1.0, 20_000.0);
+        c.accel = c.accel.clamp(1.0, 100_000.0);
+        c.brake = c.brake.clamp(1.0, 100_000.0);
+        c.turn_rate = c.turn_rate.clamp(0.01, 100.0);
+        c.grip = c.grip.clamp(0.01, 1_000.0);
+        c.response = c.response.clamp(0.1, 1_000.0);
+        c.length = c.length.clamp(2.0, 500.0);
+        c.width = c.width.clamp(1.0, 500.0);
+
+        let s = &mut self.sensors;
+        s.rays = s.rays.clamp(1, limits::MAX_RAYS);
+        s.fov_deg = s.fov_deg.clamp(1.0, 360.0);
+        s.range = s.range.clamp(10.0, 20_000.0);
+
+        let e = &mut self.evo;
+        e.hidden.truncate(limits::MAX_HIDDEN_LAYERS);
+        e.hidden
+            .iter_mut()
+            .for_each(|h| *h = (*h).clamp(1, limits::MAX_NEURONS));
+        e.elitism = e.elitism.min(limits::MAX_CARS);
+        e.mutation_rate = e.mutation_rate.clamp(0.0, 1.0);
+        e.mutation_strength = e.mutation_strength.clamp(0.0, 10.0);
+        e.tournament_size = e.tournament_size.clamp(1, 1_000);
+        e.truncation_frac = e.truncation_frac.clamp(0.01, 1.0);
+        e.crossover_rate = e.crossover_rate.clamp(0.0, 1.0);
+        e.fresh_blood = e.fresh_blood.clamp(0.0, 1.0);
+        e.mutation_spread = e.mutation_spread.clamp(0.0, 5.0);
+        e.cull_fraction = e.cull_fraction.clamp(0.0, 1.0);
+        e.dry_attempts = e.dry_attempts.min(100_000);
+
+        self.track.width = self.track.width.clamp(20.0, 2_000.0);
     }
 
     pub fn save(&self, path: &str) -> Result<(), String> {
@@ -267,9 +326,58 @@ impl Config {
     }
 }
 
+/// Hard upper limits. Sliders let you type past their range, but never past these.
+pub mod limits {
+    pub const MAX_CARS: usize = 20_000;
+    pub const MAX_RAYS: usize = 1_000;
+    pub const MAX_NEURONS: usize = 1_024;
+    pub const MAX_HIDDEN_LAYERS: usize = 16;
+}
+
 /// Non-ray inputs: forward speed and sideways slip.
 pub const INPUT_EXTRA: usize = 2;
 /// Network outputs, both tanh so always in [-1, 1]:
 /// - `out[0]` steering: -1 is full lock toward decreasing heading angle, +1 toward increasing.
 /// - `out[1]` throttle: positive accelerates, negative brakes (the car never reverses), 0 coasts.
 pub const OUTPUTS: usize = 2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_keeps_wild_values_in_range() {
+        let mut cfg = Config::default();
+        cfg.sensors.rays = 0;
+        cfg.race.population = 10_000_000;
+        cfg.evo.hidden = vec![0, 5_000_000];
+        cfg.car.max_speed = -5.0;
+        cfg.evo.mutation_rate = 9.0;
+        cfg.sanitize();
+        assert_eq!(cfg.sensors.rays, 1);
+        assert_eq!(cfg.race.population, limits::MAX_CARS);
+        assert_eq!(cfg.evo.hidden, vec![1, limits::MAX_NEURONS]);
+        assert_eq!(cfg.car.max_speed, 1.0);
+        assert_eq!(cfg.evo.mutation_rate, 1.0);
+    }
+
+    #[test]
+    fn values_past_the_old_caps_are_allowed() {
+        let mut cfg = Config::default();
+        cfg.sensors.rays = 120;
+        cfg.evo.hidden = vec![256, 128, 64];
+        cfg.race.population = 4_000;
+        cfg.sanitize();
+        assert_eq!(cfg.sensors.rays, 120);
+        assert_eq!(cfg.evo.hidden, vec![256, 128, 64]);
+        assert_eq!(cfg.race.population, 4_000);
+        assert_eq!(cfg.layers(), vec![122, 256, 128, 64, 2]);
+    }
+
+    #[test]
+    fn a_config_file_missing_fields_falls_back_to_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"race":{"population":777}}"#).unwrap();
+        assert_eq!(cfg.race.population, 777);
+        assert_eq!(cfg.car, CarCfg::default());
+    }
+}

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// Wall-clock budget for simulation steps inside one UI frame, so the window stays responsive.
 const FRAME_BUDGET: Duration = Duration::from_millis(12);
-const MAX_SPEED: f32 = 64.0;
+const MAX_SPEED: f32 = 1024.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -89,6 +89,7 @@ pub struct App {
     pub ladder: Ladder,
     pub toast: Option<(String, Instant)>,
     pub brain_files: Vec<String>,
+    pub config_files: Vec<String>,
     pub track_files: Vec<String>,
     pub frame_ms: f32,
     fit_once: bool,
@@ -143,6 +144,7 @@ impl App {
             ladder,
             toast: None,
             brain_files: crate::editor::list_json("brains"),
+            config_files: crate::editor::list_json("configs"),
             track_files: crate::editor::list_json(crate::editor::TRACK_DIR),
             frame_ms: 16.0,
             fit_once: false,
@@ -173,6 +175,20 @@ impl App {
             .cars
             .first()
             .is_some_and(|c| c.brain.layers != self.cfg.layers())
+    }
+
+    /// Replace all settings from a file. A different network shape starts a fresh population.
+    pub fn load_config_file(&mut self, path: &str) {
+        match Config::load(path) {
+            Ok(cfg) => {
+                self.cfg = cfg;
+                if self.shape_dirty() {
+                    self.world.reset_population(&self.cfg);
+                }
+                self.toast(format!("loaded {path}"));
+            }
+            Err(e) => self.toast(e),
+        }
     }
 
     pub fn load_brain(&mut self, path: &str) {
@@ -570,6 +586,7 @@ impl eframe::App for App {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
         self.frame_ms += (dt * 1000.0 - self.frame_ms) * 0.05;
 
+        self.cfg.sanitize();
         self.shortcuts(&ctx);
         self.advance(dt);
         self.sync_track(&ctx);

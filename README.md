@@ -39,20 +39,46 @@ All of it is in the left panel and applies live, except where noted.
 
 | Tab | What's in it |
 | --- | --- |
-| **Race** | training mode, endless mode, cars (10 to 3000), time limit, stall timeout, laps, finish and speed bonus, seed, save/load config and brains |
+| **Race** | training mode, endless mode, cars, time limit, stall timeout, laps, finish and speed bonus, seed, save/load config and brains |
 | **Car** | top speed, acceleration, braking, turn rate, grip (drifty to on rails), input response, size |
-| **Sensors** | ray count (1 to 31), field of view (20 to 360 deg), range |
+| **Sensors** | ray count, field of view (up to 360 deg), range |
 | **Evolution** | hidden layers, selection, elitism, crossover, mutation rate, strength and spread, fresh random brains, adaptive mutation, how many weak drivers get replaced |
 | **Track** | six presets, seeded random tracks, road width, the editor |
 | **View** | camera, which cars show rays, FOV cone, ghost, racing line, trails, overlays |
 
 Ray count and hidden layers change the shape of the network, so they need a fresh population (a button shows up in the top bar). Changing the track keeps your evolved brains and drops them on the new road. Speed goes from 0.1x to 64x, and turbo runs as fast as each frame allows.
 
+Sliders take typed values past their range. The hard limits are 20,000 cars, 1,000 rays, 1,024 neurons per layer and 16 hidden layers.
+
+### Presets
+
+`configs/hyper.json` is the "lots of cars, tuned" setup: 2,500 cars, 31 rays, a `33 -> 32 -> 16 -> 2` network, and the replacement rules below. Load it from the Race tab (*Load preset config*), or start with it:
+
+```bash
+cargo run --release -- --config configs/hyper.json
+```
+
+Save your own with *Save config*, or print the current settings with `--dump-config`.
+
+### What actually matters
+
+I ran about 200 short training runs on three tracks to see which settings change anything. The short version:
+
+| Setting | Result |
+| --- | --- |
+| **Ray count** | the big one. 31 rays got within 1% of the best lap seen, 7 rays were 3% to 11% off depending on the other settings |
+| **Network size** | barely matters. `[256, 128]` was no better than the tiny `[10, 8]`. Every neuron adds weights to tune, so bigger just learns slower |
+| **Field of view, range** | wider and longer is worse. 240 degrees and 450 range both did clearly worse than 180 and 260 |
+| **Speed and finish bonus** | no effect in continuous mode. A car only keeps a change if it scores higher, so only the order of scores counts, never their size |
+| **Replacing stuck drivers** | this is what brings the crash rate down. With 31 rays, 25% of attempts crash instead of 38% |
+
+More cars doesn't make turbo learn faster (the machine does the same number of car-steps a second), but it explores more at once and learns faster at normal speed.
+
 ### Training modes
 
 | Mode | What happens |
 | --- | --- |
-| **Continuous** (default) | every car has its own brain and trains itself. The moment it dies it respawns with a small tweak of its own best brain, and it only keeps the tweak if it did better. Each car adapts its own step size. Once per epoch (as many attempts as there are cars) the weakest drivers are replaced by children of the best |
+| **Continuous** (default) | every car has its own brain and trains itself. The moment it dies it respawns with a small tweak of its own best brain, and it only keeps the tweak if it did better. Each car adapts its own step size, and most tweaks only touch a few weights so a tuned driver keeps driving. Once per epoch (as many attempts as there are cars), drivers that are in the weak group and stuck for 8 attempts in a row are replaced by near-copies of the best |
 | **Generational** | everyone races, dead cars wait, then the whole population is replaced at once |
 
 Same number of attempts gets the same result. On Speedway every run, in both modes, ends at a 15.0 s lap. Continuous gets there with about a third of the simulated time (89 to 110 minutes against 307 to 343 for 600 attempts per car, two seeds), because nobody sits around dead waiting for the others.
@@ -81,7 +107,7 @@ It's on by default. Turn it off in the Race tab, change the patience there, or h
 
 | You get | |
 | --- | --- |
-| **Sensors** | translucent FOV cone, rays coloured red (close) to green (far), hit points |
+| **Sensors** | translucent FOV cone that stops at the road edges, rays coloured red (close) to green (far), hit points |
 | **Car** | collision circle, velocity and heading vectors, link to the nearest centerline point |
 | **Inspector** | live telemetry, per-ray distances, steering and throttle bars |
 | **Network diagram** | node colour is activation, edge colour and thickness are weight sign and size |
@@ -115,7 +141,7 @@ Drag to pan, scroll to zoom, click a car to select it. In the editor: click adds
 | Stage | What happens |
 | --- | --- |
 | **Sense** | each car casts a fan of rays at the road edges. The network gets one normalised distance per ray, plus forward speed and sideways slip |
-| **Think** | a small tanh network, `rays + 2 -> 10 -> 8 -> 2` by default. Outputs are steering and throttle in [-1, 1]. Negative throttle brakes, cars never reverse |
+| **Think** | a small tanh network, `rays + 2 -> 10 -> 8 -> 2` by default (31 rays). Outputs are steering and throttle in [-1, 1]. Negative throttle brakes, cars never reverse |
 | **Drive** | 60 Hz fixed step. Drag is tuned so full throttle hits your top speed. Sideways speed decays at the grip rate, so low grip really drifts |
 | **Score** | fitness is distance along the centerline. Cars that finish get a bonus that grows the earlier they finish, which is what pushes them from "can finish" to "finishes fast" |
 | **Evolve** | continuous: each car keeps its best brain and tweaks it, with a step size that grows when a tweak works and shrinks when it doesn't. Generational: the top cars survive unchanged and the rest are bred with selection, crossover and Gaussian mutation, plus a few fresh random brains |
@@ -125,15 +151,7 @@ Same seed and same settings give the exact same run.
 
 ### Numbers
 
-Measured on an M3 Pro, headless, first 3 generations on Grand Prix. Lots of cars die early so treat these as rough.
-
-| Cars | Sim steps/s | Car-steps/s |
-| --- | --- | --- |
-| 150 | 27,500 | ~4M |
-| 1,000 | 15,900 | ~16M |
-| 3,000 | 9,200 | ~28M |
-
-The GUI sits at 120 fps (my display's limit) with 1,500 cars on screen. Cars update in parallel with `rayon`, and the road and every car are drawn as one mesh each.
+Measured on an M3 Pro. Headless, 1,000 cars all driving with 31 rays: about 775 simulation steps a second, roughly 0.8 million car-steps a second. The window holds 120 fps (my display's limit) at normal speed with 5,000 cars on screen. Cars update in parallel with `rayon`, and the road and every car are drawn as one mesh each.
 
 <details>
 <summary><b>Command line</b></summary>
@@ -148,6 +166,7 @@ The GUI sits at 120 fps (my display's limit) with 1,500 cars on screen. Cars upd
 | `--track <name>` | `oval`, `speedway`, `clover`, `bean`, `serpentine`, `grandprix`, or `random:<seed>` |
 | `--mode <name>` | `continuous` (default) or `generational` |
 | `--pop <N>` | population size |
+| `--dump-config` | print the effective settings as JSON and exit |
 | `--seed <N>` | RNG seed |
 | `--load <file>` | start from a saved brain |
 | `--save-brain <file>` | headless: save the best brain at the end |

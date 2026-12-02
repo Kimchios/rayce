@@ -26,8 +26,8 @@ pub fn run(
     }
     let goal = cfg.race.laps as f32 * world.track.length;
     println!(
-        "{:>5} {:>9} {:>9} {:>8} {:>9} {:>7}",
-        "gen", "best", "avg", "lap%", "best time", "finish"
+        "{:>5} {:>9} {:>9} {:>8} {:>9} {:>7} {:>7}",
+        "gen", "best", "avg", "lap%", "best time", "finish", "crash"
     );
     let started = std::time::Instant::now();
     let mut done = 0;
@@ -38,8 +38,8 @@ pub fn run(
             let pct = (s.best.min(goal) / goal * 100.0).min(100.0);
             let time = s.best_time.map_or("-".to_string(), |t| format!("{t:.2}s"));
             println!(
-                "{:>5} {:>9.0} {:>9.0} {:>7.1}% {:>9} {:>7}",
-                s.generation, s.best, s.avg, pct, time, s.finished
+                "{:>5} {:>9.0} {:>9.0} {:>7.1}% {:>9} {:>7} {:>7}",
+                s.generation, s.best, s.avg, pct, time, s.finished, s.crashed
             );
             done += 1;
         }

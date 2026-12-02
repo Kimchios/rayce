@@ -37,6 +37,7 @@ OPTIONS:
     --seed <N>             RNG seed
     --load <file>          seed the population from a saved brain
     --save-brain <file>    headless: save the best brain when done
+    --dump-config          print the effective settings as JSON and exit
     --warmup <N>           GUI: evolve N generations before the window opens
     --dev                  GUI: start in developer mode
     --editor               GUI: start in the track editor
@@ -52,6 +53,7 @@ KEYS:
 
 struct Args {
     headless: bool,
+    dump_config: bool,
     gens: usize,
     warmup: usize,
     load: Option<String>,
@@ -69,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let mut a = Args {
         headless: false,
+        dump_config: false,
         gens: 40,
         warmup: 0,
         load: None,
@@ -94,6 +97,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--headless" => a.headless = true,
+            "--dump-config" => a.dump_config = true,
             "--dev" => a.dev = true,
             "--editor" => a.editor = true,
             "--turbo" => a.turbo = true,
@@ -182,6 +186,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if args.dump_config {
+        match serde_json::to_string_pretty(&args.cfg) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let result = if args.headless {
         headless::run(args.cfg, args.gens, args.load, args.save)
     } else {

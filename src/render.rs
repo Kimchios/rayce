@@ -378,7 +378,7 @@ pub fn draw_sensors(
             .and_then(|i| world.cars.get(i))
             .filter(|c| c.is_alive())
     {
-        draw_fov_wedge(s, car, cfg);
+        draw_fov_wedge(s, &world.track, car, cfg);
     }
 }
 
@@ -397,19 +397,25 @@ fn draw_car_rays(s: &Scene, car: &Car, cfg: &Config, alpha: u8, hits: bool) {
     }
 }
 
-/// Translucent camera-style cone showing the sensor field of view, fading with distance.
-fn draw_fov_wedge(s: &Scene, car: &Car, cfg: &Config) {
-    let n = car.sensors.len();
-    let segs = (n * 4).clamp(16, 96);
-    let center_col = rgba(90, 170, 255, 70);
-    let rim_col = rgba(90, 170, 255, 6);
+/// Translucent camera-style cone showing the sensor field of view. Its edge follows the road
+/// edges (it is cut off wherever a ray would hit one), so it never spills onto the grass.
+fn draw_fov_wedge(s: &Scene, track: &Track, car: &Car, cfg: &Config) {
+    let segs = 128;
+    let range = cfg.sensors.range;
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(s.p(car.pos), center_col);
+    mesh.colored_vertex(s.p(car.pos), rgba(90, 170, 255, 80));
     for k in 0..=segs {
-        let a = Car::ray_angle(car.heading, k, segs + 1, cfg.sensors.fov_deg);
+        let dir = Vec2::from_angle(Car::ray_angle(
+            car.heading,
+            k,
+            segs + 1,
+            cfg.sensors.fov_deg,
+        ));
+        let dist = track.cast_ray(car.pos, dir, range, car.idx);
+        let fade = 1.0 - 0.75 * (dist / range);
         mesh.colored_vertex(
-            s.p(car.pos + Vec2::from_angle(a) * cfg.sensors.range),
-            rim_col,
+            s.p(car.pos + dir * dist),
+            rgba(90, 170, 255, (34.0 * fade) as u8),
         );
     }
     for k in 0..segs as u32 {
