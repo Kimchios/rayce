@@ -481,6 +481,10 @@ impl App {
         if self.follow_leader && !self.editor.active {
             self.selected = self.world.leader();
         }
+        // lowering the population removes cars; don't keep pointing at one that is gone
+        if self.selected.is_some_and(|i| i >= self.world.cars.len()) {
+            self.selected = None;
+        }
         let follow = self.selected_car().map(|c| c.pos);
         let track = match (&self.editor.preview, self.editor.active) {
             (Some(t), true) => t,

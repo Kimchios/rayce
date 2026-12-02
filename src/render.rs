@@ -276,6 +276,8 @@ fn push_vehicle(mesh: &mut Mesh, s: &Scene, v: &Vehicle, body: Color32, braking:
 
 /// Which cars get sensor rays drawn, per the current view mode.
 fn sensor_targets(world: &World, selected: Option<usize>, mode: SensorView) -> Vec<usize> {
+    // The selection can outlive a car: lowering the population removes cars from the end.
+    let selected = selected.filter(|&i| i < world.cars.len());
     match mode {
         SensorView::Off => Vec::new(),
         SensorView::Selected => selected.into_iter().collect(),
@@ -536,5 +538,27 @@ pub fn draw_editor_points(s: &Scene, points: &[Vec2], hovered: Option<usize>, er
             if hot { 8.0 } else { 6.0 },
             Stroke::new(1.5, Color32::BLACK),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::build_track;
+
+    #[test]
+    fn a_stale_selection_never_indexes_past_the_cars() {
+        let mut cfg = Config::default();
+        cfg.race.population = 18;
+        let world = World::new(&cfg, build_track(&cfg).unwrap());
+        for mode in SensorView::ALL {
+            for selected in [None, Some(0), Some(17), Some(18), Some(5000)] {
+                let targets = sensor_targets(&world, selected, mode);
+                assert!(
+                    targets.iter().all(|&i| i < world.cars.len()),
+                    "{mode:?} with selection {selected:?} gave {targets:?}"
+                );
+            }
+        }
     }
 }
