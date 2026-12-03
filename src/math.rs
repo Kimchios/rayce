@@ -57,6 +57,10 @@ impl Vec2 {
     pub fn angle(self) -> f32 {
         self.y.atan2(self.x)
     }
+    /// Rotate by the angle of the unit vector `r` (complex multiplication).
+    pub fn rotate(self, r: Vec2) -> Vec2 {
+        v2(self.x * r.x - self.y * r.y, self.x * r.y + self.y * r.x)
+    }
 }
 
 impl Add for Vec2 {
@@ -94,6 +98,30 @@ impl SubAssign for Vec2 {
     }
 }
 
+/// `atan2` to within about 1e-5 rad (a minimax polynomial on [0, 1] plus octant folding), several
+/// times cheaper than the exact one. Only used to pick candidate rays, never for a result.
+pub fn fast_atan2(y: f32, x: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (ax, ay) = (x.abs(), y.abs());
+    let (mn, mx) = (ax.min(ay), ax.max(ay));
+    if mx == 0.0 {
+        return 0.0;
+    }
+    let a = mn / mx;
+    let s = a * a;
+    let mut r = a
+        * (0.999_977_26
+            + s * (-0.332_623_47
+                + s * (0.193_543_46 + s * (-0.116_432_87 + s * (0.052_653_32 - s * 0.011_721_2)))));
+    if ay > ax {
+        r = FRAC_PI_2 - r;
+    }
+    if x < 0.0 {
+        r = PI - r;
+    }
+    if y < 0.0 { -r } else { r }
+}
+
 /// Standard normal sample (Box-Muller).
 pub fn gauss<R: Rng + ?Sized>(rng: &mut R) -> f32 {
     let u1: f32 = rng.gen_range(1e-7..1.0);
@@ -102,13 +130,20 @@ pub fn gauss<R: Rng + ?Sized>(rng: &mut R) -> f32 {
 }
 
 /// Wrap an angle into (-pi, pi].
-pub fn wrap_angle(mut a: f32) -> f32 {
+pub fn wrap_angle(a: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
-    while a > PI {
-        a -= TAU;
+    // almost always within one turn: a branch is far cheaper than a float remainder
+    let a = if a > PI {
+        a - TAU
+    } else if a <= -PI {
+        a + TAU
+    } else {
+        return a;
+    };
+    if a > PI || a <= -PI {
+        let w = (a + PI).rem_euclid(TAU) - PI;
+        if w <= -PI { w + TAU } else { w }
+    } else {
+        a
     }
-    while a <= -PI {
-        a += TAU;
-    }
-    a
 }

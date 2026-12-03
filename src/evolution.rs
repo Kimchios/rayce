@@ -151,8 +151,13 @@ impl Evolution {
         pop
     }
 
-    pub fn random_brain(&mut self, layers: &[usize]) -> Brain {
-        Brain::random(layers, &mut self.rng)
+    /// A random brain with the same shape, activation and sensor layout as `model`.
+    pub fn random_like(&mut self, model: &Brain) -> Brain {
+        Brain {
+            activation: model.activation,
+            layout: model.layout.clone(),
+            ..Brain::random(&model.layers, &mut self.rng)
+        }
     }
 
     /// The brain a lineage drives next: its best brain nudged by its own step size. A lineage whose
@@ -198,13 +203,15 @@ impl Evolution {
                 .partial_cmp(&lineages[a].best_fitness)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let victims_n = (ranked.len() as f32 * cfg.evo.cull_fraction).round() as usize;
+        // Always keep at least one parent to breed from.
+        let victims_n = ((ranked.len() as f32 * cfg.evo.cull_fraction).round() as usize)
+            .min(ranked.len().saturating_sub(1));
         if ranked.len() < 4 || victims_n == 0 {
             return Vec::new();
         }
         let keep = ranked.len() - victims_n;
         let fitness: Vec<f32> = lineages.iter().map(|l| l.best_fitness).collect();
-        let layers = lineages[ranked[0]].best.layers.clone();
+        let model = lineages[ranked[0]].best.clone();
         let e = &cfg.evo;
         // Only drivers that are both near the bottom and stuck get replaced. With
         // `dry_attempts` at 0 every bottom driver goes, stuck or not.
@@ -215,7 +222,7 @@ impl Evolution {
             .collect();
         for &v in &victims {
             let child = if self.rng.gen_range(0.0..1.0) < e.fresh_blood {
-                Brain::random(&layers, &mut self.rng)
+                self.random_like(&model)
             } else {
                 let a = self.select(&ranked[..keep], &fitness, cfg);
                 let mut child = if e.crossover != Crossover::None
@@ -315,9 +322,8 @@ impl Evolution {
             child.mutate(e.mutation_rate, strength * scale, &mut self.rng);
             next.push(child);
         }
-        let layers = brains[0].layers.clone();
         for _ in 0..fresh {
-            next.push(Brain::random(&layers, &mut self.rng));
+            next.push(self.random_like(&brains[0]));
         }
         next
     }
@@ -338,7 +344,8 @@ impl Evolution {
                 best
             }
             Selection::Truncation => {
-                let top = ((len as f32 * cfg.evo.truncation_frac).round() as usize).clamp(2, len);
+                let top = ((len as f32 * cfg.evo.truncation_frac).round() as usize)
+                    .clamp(2.min(len), len);
                 order[self.rng.gen_range(0..top)]
             }
             Selection::RankRoulette => {

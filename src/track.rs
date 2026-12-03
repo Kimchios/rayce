@@ -168,6 +168,14 @@ pub struct Track {
     pub left: Vec<Vec2>,
     pub right: Vec<Vec2>,
     pub dir: Vec<Vec2>,
+    /// `dir` as angles, for sensors that compare the road's direction with a car's heading.
+    pub dir_angle: Vec<f32>,
+    /// Terrain at each centerline point: height (m), slope (rise per metre), vertical curvature
+    /// (1/m, positive in dips) and banking (rad, positive when the left edge is the low side).
+    pub height: Vec<f32>,
+    pub grade: Vec<f32>,
+    pub vertical_curve: Vec<f32>,
+    pub bank: Vec<f32>,
     pub length: f32,
     /// Actual spacing between centerline points (close to RESAMPLE_STEP).
     pub step: f32,
@@ -257,6 +265,11 @@ impl Track {
             center,
             left,
             right,
+            dir_angle: dir.iter().map(|d| d.angle()).collect(),
+            height: vec![0.0; nc],
+            grade: vec![0.0; nc],
+            vertical_curve: vec![0.0; nc],
+            bank: vec![0.0; nc],
             dir,
             length: step * nc as f32,
             step,
@@ -266,25 +279,86 @@ impl Track {
         })
     }
 
-    /// Random closed track from a seed. Retries with derived seeds until one is valid.
-    pub fn random(seed: u64, complexity: f32, width: f32) -> Track {
+    /// Random closed track from a seed. Retries with derived seeds until one is valid, then falls
+    /// back to the oval. Only a road too wide for even the oval fails.
+    pub fn random(seed: u64, complexity: f32, width: f32) -> Result<Track, TrackError> {
         for attempt in 0..300u64 {
             let s = seed.wrapping_add(attempt.wrapping_mul(7919));
             let control = random_control(s, complexity);
             if let Ok(t) = Track::build(&format!("random-{seed}"), control, width) {
-                return t;
+                return Ok(t);
             }
         }
         Track::build("random-fallback", Preset::Oval.control_points(), width)
-            .expect("oval is always valid")
     }
 
     pub fn n(&self) -> usize {
         self.center.len()
     }
 
+    /// Give the track hills (`hills` metres from lowest to highest point) and banking (`banking`
+    /// degrees in the tightest corners, less in gentler ones, the inside always lower). The hill
+    /// profile is a few smooth waves around the lap, the same every time for the same track.
+    pub fn with_terrain(mut self, hills: f32, banking: f32) -> Track {
+        let n = self.n();
+        let step_m = self.step * crate::physics::METERS_PER_UNIT;
+        // waves that close on themselves over one lap; phases from the track's own shape
+        let seed = (self.length * 7.31 + self.control.len() as f32 * 13.7).fract();
+        let waves = [
+            (1.0, 1.0, seed * std::f32::consts::TAU),
+            (2.0, 0.55, seed * 17.0),
+            (3.0, 0.3, seed * 29.0),
+        ];
+        let mut h: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                waves.iter().map(|&(k, a, ph)| a * (k * t + ph).sin()).sum()
+            })
+            .collect();
+        let (lo, hi) = h
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        let scale = if hi > lo { hills / (hi - lo) } else { 0.0 };
+        h.iter_mut().for_each(|x| *x = (*x - lo) * scale);
+        let at = |i: isize| h[i.rem_euclid(n as isize) as usize];
+        self.grade = (0..n as isize)
+            .map(|i| (at(i + 1) - at(i - 1)) / (2.0 * step_m))
+            .collect();
+        self.vertical_curve = (0..n as isize)
+            .map(|i| (at(i + 1) - 2.0 * at(i) + at(i - 1)) / (step_m * step_m))
+            .collect();
+        self.height = h;
+        // banking follows the (smoothed) curvature: turning toward +perp banks the left edge low
+        let curve: Vec<f32> = (0..n)
+            .map(|i| {
+                (-3..=3)
+                    .map(|o| {
+                        let a = self.wrap(i as isize + o);
+                        self.dir[a].cross(self.dir[self.wrap(a as isize + 1)])
+                    })
+                    .sum::<f32>()
+            })
+            .collect();
+        let tightest = curve.iter().fold(0.0f32, |m, c| m.max(c.abs())).max(1e-6);
+        self.bank = curve
+            .iter()
+            .map(|c| banking.to_radians() * c / tightest)
+            .collect();
+        self
+    }
+
     pub fn wrap(&self, i: isize) -> usize {
         i.rem_euclid(self.n() as isize) as usize
+    }
+
+    /// The road at centerline point `idx`, for the physics.
+    pub fn ground(&self, idx: usize) -> crate::physics::Ground {
+        crate::physics::Ground {
+            along: self.dir[idx],
+            grade: self.grade[idx],
+            vertical_curve: self.vertical_curve[idx],
+            bank: self.bank[idx],
+        }
     }
 
     pub fn start_pos(&self) -> Vec2 {
@@ -297,25 +371,46 @@ impl Track {
 
     /// Index of the centerline point closest to `pos`, searching `radius` points around `hint`.
     pub fn nearest_local(&self, pos: Vec2, hint: usize, radius: isize) -> usize {
-        let mut best = hint;
-        let mut best_d = f32::MAX;
-        for o in -radius..=radius {
-            let i = self.wrap(hint as isize + o);
+        let n = self.n();
+        let mut i = self.wrap(hint as isize - radius);
+        let (mut best, mut best_d) = (hint, f32::MAX);
+        for _ in 0..=2 * radius {
             let d = self.center[i].dist_sq(pos);
             if d < best_d {
                 best_d = d;
                 best = i;
             }
+            i = if i + 1 == n { 0 } else { i + 1 };
         }
         best
     }
 
+    fn prev(&self, i: usize) -> usize {
+        if i == 0 { self.n() - 1 } else { i - 1 }
+    }
+
+    fn next(&self, i: usize) -> usize {
+        if i + 1 == self.n() { 0 } else { i + 1 }
+    }
+
     /// Distance from `pos` to the centerline polyline near `idx`.
     pub fn centerline_distance(&self, pos: Vec2, idx: usize) -> f32 {
-        let a = self.center[self.wrap(idx as isize - 1)];
+        let a = self.center[self.prev(idx)];
         let b = self.center[idx];
-        let c = self.center[self.wrap(idx as isize + 1)];
+        let c = self.center[self.next(idx)];
         point_seg_dist(pos, a, b).min(point_seg_dist(pos, b, c))
+    }
+
+    /// Closest point to `pos` on the centerline polyline near `idx`.
+    pub fn closest_on_centerline(&self, pos: Vec2, idx: usize) -> Vec2 {
+        let b = self.center[idx];
+        let p = closest_on_segment(pos, self.center[self.prev(idx)], b);
+        let q = closest_on_segment(pos, b, self.center[self.next(idx)]);
+        if p.dist_sq(pos) <= q.dist_sq(pos) {
+            p
+        } else {
+            q
+        }
     }
 
     /// Signed lateral offset of `pos` from the centerline at `idx` (positive toward `left`).
@@ -330,23 +425,172 @@ impl Track {
             .clamp(-self.step, self.step)
     }
 
-    /// Cast a ray against the road edges near `hint`; returns the hit distance or `range`.
+    /// Cast one ray against the road edges near `hint`; returns the hit distance or `range`.
+    #[cfg(test)]
     pub fn cast_ray(&self, origin: Vec2, dir: Vec2, range: f32, hint: usize) -> f32 {
-        let w = ((range / self.step).ceil() as isize + 3).min(self.n() as isize / 2);
-        let mut best = range;
-        for o in -w..=w {
-            let i = self.wrap(hint as isize + o);
-            let j = self.wrap(hint as isize + o + 1);
-            if let Some(t) = ray_segment(origin, dir, self.left[i], self.left[j]) {
-                best = best.min(t);
-            }
-            if let Some(t) = ray_segment(origin, dir, self.right[i], self.right[j]) {
-                best = best.min(t);
+        let mut out = [range];
+        self.cast_fan(origin, dir.angle(), 0.0, &[dir], range, hint, &mut out);
+        out[0]
+    }
+
+    /// Cast a fan of rays from `origin` against the road edges near `hint`.
+    ///
+    /// The fan is `dirs.len()` unit rays spread evenly over `fov` radians, centred on `heading`,
+    /// listed from `heading - fov / 2` upwards (exactly what [`crate::car::Car::ray_dirs`] makes).
+    /// `out[k]` gets the hit distance along `dirs[k]`, or `range` if nothing is hit.
+    ///
+    /// Instead of testing every ray against every nearby segment, each segment works out which
+    /// rays point into the angle it covers as seen from `origin` and tests only those, usually one
+    /// to three. The angle uses a fast approximation, padded by a safety margin, and the final
+    /// hit test is exact, so the result is the same as testing every pair.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cast_fan(
+        &self,
+        origin: Vec2,
+        heading: f32,
+        fov: f32,
+        dirs: &[Vec2],
+        range: f32,
+        hint: usize,
+        out: &mut [f32],
+    ) {
+        debug_assert_eq!(dirs.len(), out.len());
+        out.fill(range);
+        let rays = dirs.len();
+        if rays == 0 {
+            return;
+        }
+        let n = self.n();
+        let w = ((range / self.step).ceil() as usize + 3).min(n / 2);
+        // An edge segment is at most ~2 steps long (outer edge of the tightest allowed curve), so
+        // a segment whose endpoints are both farther than this can't be hit within `range`.
+        let reach = range + 2.0 * self.step;
+        let reach_sq = reach * reach;
+        let fan = FanIndex::new(fov, rays);
+        // With a field of view up to 180 degrees no ray points backwards, so a segment entirely
+        // behind the origin can't be hit. The small negative margin keeps a ray at exactly 90
+        // degrees seeing a segment it grazes.
+        let heading = wrap_angle(heading); // keeps the angle differences below within one turn
+        let fwd = Vec2::from_angle(heading);
+        let cull_behind = fov <= std::f32::consts::PI;
+        let behind = -1e-4 * reach;
+        let angle_of = |rel: Vec2| wrap_pi(fast_atan2(rel.y, rel.x) - heading);
+        let first = (hint + n - w) % n;
+        for edge in [&self.left, &self.right] {
+            let mut i = first;
+            let mut a = edge[i];
+            let mut ao = a - origin;
+            // each vertex's angle is worked out at most once, and only when a segment needs it
+            let mut a_angle = None;
+            for _ in 0..=2 * w {
+                i = self.next(i);
+                let b = edge[i];
+                let bo = b - origin;
+                let mut b_angle = None;
+                let in_reach = ao.length_sq() <= reach_sq || bo.length_sq() <= reach_sq;
+                if in_reach && !(cull_behind && ao.dot(fwd) < behind && bo.dot(fwd) < behind) {
+                    let pa = *a_angle.get_or_insert_with(|| angle_of(ao));
+                    let pb = *b_angle.get_or_insert_with(|| angle_of(bo));
+                    let e = b - a;
+                    let num = ao.cross(e);
+                    let mut hit = |k: usize| {
+                        let d = dirs[k];
+                        let denom = d.cross(e);
+                        if denom.abs() < 1e-8 {
+                            return;
+                        }
+                        // `0 <= c / denom <= 1` without dividing: same sign and |c| <= |denom|
+                        // (division rounds correctly, so this is exactly equivalent)
+                        let c = ao.cross(d);
+                        if (c != 0.0 && (c < 0.0) != (denom < 0.0)) || c.abs() > denom.abs() {
+                            return;
+                        }
+                        let t = num / denom;
+                        if t >= 0.0 && t < out[k] {
+                            out[k] = t;
+                        }
+                    };
+                    let sweep = wrap_pi(pb - pa);
+                    if sweep.abs() > 3.0 {
+                        // the segment passes (almost) through the origin: be thorough
+                        (0..rays).for_each(&mut hit);
+                    } else {
+                        let (lo, hi) = if sweep >= 0.0 {
+                            (pa, pa + sweep)
+                        } else {
+                            (pa + sweep, pa)
+                        };
+                        fan.each_in(lo, hi, &mut hit);
+                        // the covered angle may wrap around behind the car
+                        if lo < -std::f32::consts::PI {
+                            fan.each_in(lo + TAU, hi + TAU, &mut hit);
+                        } else if hi > std::f32::consts::PI {
+                            fan.each_in(lo - TAU, hi - TAU, &mut hit);
+                        }
+                    }
+                }
+                (a, ao, a_angle) = (b, bo, b_angle);
             }
         }
-        best
     }
 }
+
+/// Wrap an angle in (-3pi, 3pi) into (-pi, pi] with a couple of branches, no division.
+fn wrap_pi(a: f32) -> f32 {
+    use std::f32::consts::PI;
+    if a > PI {
+        a - TAU
+    } else if a <= -PI {
+        a + TAU
+    } else {
+        a
+    }
+}
+
+/// Maps an angle (relative to the fan's centre) to the indices of the fan's rays around it.
+struct FanIndex {
+    half: f32,
+    /// Rays per radian; 0 for a single ray, which then covers every angle.
+    per_rad: f32,
+    last: usize,
+}
+
+impl FanIndex {
+    /// Angular slack around the covered angle. It covers the approximate arctangent (about 1e-5
+    /// rad off) and drift in the incrementally rotated ray directions (well under 1e-4 rad even
+    /// with a thousand rays) many times over.
+    const SLACK: f32 = 1e-3;
+
+    fn new(fov: f32, rays: usize) -> FanIndex {
+        let per_rad = if rays > 1 && fov > 0.0 {
+            (rays - 1) as f32 / fov
+        } else {
+            0.0
+        };
+        FanIndex {
+            half: fov * 0.5,
+            per_rad,
+            last: rays - 1,
+        }
+    }
+
+    /// Call `f` for every ray whose angle could fall in `[lo, hi]`.
+    fn each_in(&self, lo: f32, hi: f32, f: &mut impl FnMut(usize)) {
+        if self.per_rad == 0.0 {
+            f(0);
+            return;
+        }
+        let a = ((lo - Self::SLACK + self.half) * self.per_rad).ceil();
+        let b = ((hi + Self::SLACK + self.half) * self.per_rad).floor();
+        if b < a || b < 0.0 || a > self.last as f32 {
+            return;
+        }
+        let (a, b) = (a.max(0.0) as usize, (b as usize).min(self.last));
+        (a..=b).for_each(f);
+    }
+}
+
+const TAU: f32 = std::f32::consts::TAU;
 
 /// Centripetal Catmull-Rom (Barry-Goldman form): no loops or overshoot on unevenly spaced points.
 fn catmull_rom(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
@@ -385,6 +629,15 @@ fn random_control(seed: u64, complexity: f32) -> Vec<Vec2> {
     })
 }
 
+pub fn closest_on_segment(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+    let ab = b - a;
+    let l2 = ab.length_sq();
+    if l2 < 1e-9 {
+        return a;
+    }
+    a + ab * ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+}
+
 pub fn point_seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
@@ -393,23 +646,6 @@ pub fn point_seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     }
     let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
     p.dist(a + ab * t)
-}
-
-/// Ray (origin `o`, unit direction `d`) against segment `a`-`b`. Returns distance along the ray.
-pub fn ray_segment(o: Vec2, d: Vec2, a: Vec2, b: Vec2) -> Option<f32> {
-    let e = b - a;
-    let denom = d.cross(e);
-    if denom.abs() < 1e-8 {
-        return None;
-    }
-    let ao = a - o;
-    let t = ao.cross(e) / denom;
-    let u = ao.cross(d) / denom;
-    if t >= 0.0 && (0.0..=1.0).contains(&u) {
-        Some(t)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -429,8 +665,8 @@ mod tests {
     #[test]
     fn random_tracks_are_valid_and_deterministic() {
         for seed in 0..25 {
-            let a = Track::random(seed, 1.0, 96.0);
-            let b = Track::random(seed, 1.0, 96.0);
+            let a = Track::random(seed, 1.0, 96.0).unwrap();
+            let b = Track::random(seed, 1.0, 96.0).unwrap();
             assert_eq!(a.center.len(), b.center.len());
             assert!(a.length > 2000.0);
         }
@@ -451,9 +687,111 @@ mod tests {
     }
 
     #[test]
+    fn fast_atan2_is_close_to_the_real_one() {
+        let worst = (0..20_000)
+            .map(|i| {
+                let a = i as f32 * 0.000_317 * TAU;
+                let (y, x) = (a.sin() * (1.0 + i as f32), a.cos() * (1.0 + i as f32));
+                wrap_angle(fast_atan2(y, x) - y.atan2(x)).abs()
+            })
+            .fold(0.0, f32::max);
+        assert!(worst < 2e-5, "worst error {worst}");
+        assert_eq!(fast_atan2(0.0, 0.0), 0.0);
+    }
+
+    /// The angular shortcut must give exactly what testing every ray against every segment gives.
+    #[test]
+    fn fan_matches_brute_force_everywhere() {
+        // every ray against every segment in the same window of road around `hint`
+        let brute = |t: &Track, o: Vec2, d: Vec2, range: f32, hint: usize| {
+            let n = t.n();
+            let w = ((range / t.step).ceil() as usize + 3).min(n / 2);
+            let mut best = range;
+            for edge in [&t.left, &t.right] {
+                for o_i in 0..=2 * w {
+                    let i = (hint + n - w + o_i) % n;
+                    let (a, b) = (edge[i], edge[(i + 1) % n]);
+                    let (ao, e) = (a - o, b - a);
+                    let denom = d.cross(e);
+                    if denom.abs() < 1e-8 {
+                        continue;
+                    }
+                    let (tt, u) = (ao.cross(e) / denom, ao.cross(d) / denom);
+                    if tt >= 0.0 && (0.0..=1.0).contains(&u) {
+                        best = best.min(tt);
+                    }
+                }
+            }
+            best
+        };
+        for preset in [Preset::GrandPrix, Preset::Clover, Preset::Serpentine] {
+            let t = Track::build("t", preset.control_points(), 96.0).unwrap();
+            for (rays, fov_deg) in [(1, 90.0), (5, 60.0), (31, 180.0), (64, 270.0), (200, 360.0)] {
+                let mut out = vec![0.0; rays];
+                for k in (0..t.n()).step_by(7) {
+                    for (lat, turn) in [(0.0, 0.0), (30.0, 0.7), (-38.0, -1.3), (12.0, 3.0)] {
+                        let o = t.center[k] + t.dir[k].perp() * lat;
+                        let heading = t.dir[k].angle() + turn;
+                        let dirs: Vec<Vec2> =
+                            crate::car::Car::ray_dirs(heading, rays, fov_deg).collect();
+                        t.cast_fan(
+                            o,
+                            heading,
+                            f32::to_radians(fov_deg),
+                            &dirs,
+                            260.0,
+                            k,
+                            &mut out,
+                        );
+                        for (r, (&d, &got)) in dirs.iter().zip(&out).enumerate() {
+                            let want = brute(&t, o, d, 260.0, k);
+                            assert_eq!(
+                                got, want,
+                                "{preset:?} rays {rays} fov {fov_deg} k {k} ray {r}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_random_track_too_wide_for_any_layout_is_an_error_not_a_crash() {
+        let started = std::time::Instant::now();
+        for width in [600.0, 1200.0, 2000.0] {
+            assert!(Track::random(7926, 0.95, width).is_err(), "width {width}");
+        }
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn too_wide_road_is_rejected() {
         let r = Track::build("tight", Preset::Serpentine.control_points(), 400.0);
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn terrain_has_the_asked_hills_and_banks_the_inside_of_corners() {
+        let t = Track::build("o", Preset::Oval.control_points(), 100.0)
+            .unwrap()
+            .with_terrain(8.0, 10.0);
+        let (lo, hi) = t
+            .height
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!((hi - lo - 8.0).abs() < 1e-3);
+        // the oval turns toward +perp all the way round, so its left edge is always the low side
+        assert!(t.bank.iter().all(|&b| b >= -1e-6));
+        let max = t.bank.iter().fold(0.0f32, |m, &b| m.max(b));
+        assert!((max - 10f32.to_radians()).abs() < 1e-4);
+        // slopes add up to nothing over a lap
+        let climb: f32 = t.grade.iter().sum::<f32>() * t.step * crate::physics::METERS_PER_UNIT;
+        assert!(climb.abs() < 0.5, "net climb {climb}");
     }
 
     #[test]

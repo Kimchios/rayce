@@ -154,7 +154,7 @@ mod tests {
             let TrackKind::Random { seed, complexity } = kind else {
                 panic!("endless tracks are random")
             };
-            let t = Track::random(seed, complexity, width);
+            let t = Track::random(seed, complexity, width).unwrap();
             assert!(
                 !t.name.contains("fallback"),
                 "level {level} could not build a valid track"

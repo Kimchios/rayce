@@ -83,6 +83,18 @@ impl App {
                 if ui.button(restart).on_hover_text("R").clicked() {
                     self.world.restart_generation(&self.cfg);
                 }
+                let drive = if self.player.is_some() {
+                    "Stop driving"
+                } else {
+                    "Drive yourself"
+                };
+                if ui
+                    .button(drive)
+                    .on_hover_text("P. Race the AI on the same physics: arrows or WASD.")
+                    .clicked()
+                {
+                    self.toggle_player();
+                }
                 if ui
                     .button("New population")
                     .on_hover_text("Forget everything and start from random brains")
@@ -208,6 +220,42 @@ impl App {
         )
         .on_hover_text("Cars that stop making progress for this long are removed. 0 disables.");
         ui.add(free_slider(&mut r.laps, 1..=20).text("laps to finish"));
+
+        heading(ui, "Walls");
+        ui.horizontal(|ui| {
+            for w in Walls::ALL {
+                ui.selectable_value(&mut r.walls, w, w.label());
+            }
+        });
+        note(
+            ui,
+            match r.walls {
+                Walls::Crash => "Touching a wall ends the attempt.",
+                Walls::Bounce => {
+                    "Walls are solid: cars bounce and scrape along them and keep going. They may learn to use a wall to get round a corner faster than grip alone allows."
+                }
+                Walls::Runoff => {
+                    "No wall at the road edge: kerbs, then grass with half the grip and lots of drag, then a barrier that ends the attempt. Realistic cars feel the surface under each wheel."
+                }
+            },
+        );
+        ui.add_enabled(
+            r.walls == Walls::Runoff,
+            free_slider(&mut r.runoff_width, 10.0..=200.0).text("runoff width"),
+        );
+        let bounce = r.walls == Walls::Bounce;
+        ui.add_enabled(
+            bounce,
+            free_slider(&mut r.wall_restitution, 0.0..=1.0).text("bounciness"),
+        )
+        .on_hover_text(
+            "Share of the speed into the wall that comes back out. 0 = dead stop, 1 = rubber.",
+        );
+        ui.add_enabled(
+            bounce,
+            free_slider(&mut r.wall_friction, 0.0..=2.0).text("wall friction"),
+        )
+        .on_hover_text("Friction between car and wall. Scraping costs speed in proportion to how hard the car is pressed into the wall.");
         let mut reseed = false;
         ui.horizontal(|ui| {
             ui.label("seed");
@@ -282,24 +330,49 @@ impl App {
 
     fn tab_car(&mut self, ui: &mut Ui) {
         let c = &mut self.cfg.car;
-        heading(ui, "Performance");
-        ui.add(free_slider(&mut c.max_speed, 80.0..=2000.0).text("top speed"));
-        ui.add(free_slider(&mut c.accel, 40.0..=2000.0).text("acceleration"));
-        ui.add(free_slider(&mut c.brake, 40.0..=4000.0).text("braking"));
-        heading(ui, "Handling");
-        ui.add(free_slider(&mut c.turn_rate, 0.4..=12.0).text("turn rate"));
-        ui.add(
-            free_slider(&mut c.grip, 0.5..=100.0)
-                .logarithmic(true)
-                .text("grip"),
-        )
-        .on_hover_text("How fast sideways velocity is killed. Low = drifty, high = on rails.");
-        ui.add(free_slider(&mut c.response, 2.0..=100.0).text("input response"))
-            .on_hover_text("How quickly steering and throttle follow the network's output.");
+        heading(ui, "Physics");
+        ui.horizontal(|ui| {
+            for m in PhysicsModel::ALL {
+                ui.selectable_value(&mut c.physics, m, m.label());
+            }
+        });
+        note(ui, c.physics.blurb());
+        if c.physics == PhysicsModel::Realistic {
+            ComboBox::from_id_salt("car_preset")
+                .selected_text("Load a car...")
+                .show_ui(ui, |ui| {
+                    for p in crate::presets::CarPreset::ALL {
+                        if ui.selectable_label(false, p.label()).clicked() {
+                            let car = p.build();
+                            c.real = car.real;
+                            c.length = car.length;
+                            c.width = car.width;
+                        }
+                    }
+                });
+        }
+        match c.physics {
+            PhysicsModel::Arcade => arcade_settings(ui, c),
+            PhysicsModel::Realistic => realistic_settings(ui, &mut c.real),
+        }
         heading(ui, "Body");
         ui.add(free_slider(&mut c.length, 12.0..=120.0).text("length"));
         ui.add(free_slider(&mut c.width, 6.0..=60.0).text("width"));
-        note(ui, "Collision uses a circle of 30% of the car length.");
+        let m = crate::physics::METERS_PER_UNIT;
+        note(
+            ui,
+            &format!(
+                "{:.2} m x {:.2} m. {}",
+                c.length * m,
+                c.width * m,
+                match c.physics {
+                    PhysicsModel::Arcade => "Collision uses a circle of 30% of the car length.",
+                    PhysicsModel::Realistic => "Collision uses the car's four corners.",
+                }
+            ),
+        );
+        ui.add(free_slider(&mut c.response, 2.0..=100.0).text("input response"))
+            .on_hover_text("How quickly steering and throttle follow the network's output.");
         ui.add_space(6.0);
         if ui.button("Reset to defaults").clicked() {
             self.cfg.car = CarCfg::default();
@@ -325,9 +398,48 @@ impl App {
                 .text("field of view"),
         );
         ui.add(free_slider(&mut s.range, 60.0..=2000.0).text("range"));
+
+        heading(ui, "Body sense");
+        ui.checkbox(&mut s.speed, "forward speed");
+        ui.checkbox(&mut s.slip, "sideways slide");
+        ui.checkbox(&mut s.yaw_rate, "rotation rate (yaw)");
+        ui.checkbox(&mut s.g_forces, "g-forces (forward, sideways)");
+        ui.checkbox(&mut s.tire_grip, "tire grip in use (front, rear)")
+            .on_hover_text("How close the tires are to sliding. Realistic model only.");
+        ui.checkbox(&mut s.drivetrain, "engine speed and gear")
+            .on_hover_text("Realistic model only.");
+        ui.checkbox(&mut s.contact, "wall or grass contact");
+
+        heading(ui, "Road sense");
+        ui.add(free_slider(&mut s.lookahead, 0..=12).text("lookahead points"))
+            .on_hover_text("The direction of the road at points ahead, relative to the car. Lets the network see corners coming beyond its rays.");
+        ui.add_enabled(
+            s.lookahead > 0,
+            free_slider(&mut s.lookahead_spacing, 20.0..=600.0).text("lookahead spacing"),
+        );
+        ui.checkbox(
+            &mut s.track_position,
+            "position on the road (offset, angle)",
+        );
+
+        heading(ui, "Brain outputs");
+        ui.checkbox(&mut s.separate_brake, "separate gas and brake pedals")
+            .on_hover_text("Lets the car brake and accelerate at once (trail braking, left-foot braking) instead of one signed throttle.");
+        ui.add(free_slider(&mut s.memory, 0..=16).text("memory cells"))
+            .on_hover_text("Extra outputs fed back as inputs on the next step: the network can remember things, like being mid-corner.");
+
+        let io = self.cfg.layout();
         note(
             ui,
-            "Inputs to the network: one distance per ray, plus forward speed and sideways slip.",
+            &format!(
+                "The network reads {} inputs and drives {} outputs.",
+                io.inputs(),
+                io.outputs()
+            ),
+        );
+        note(
+            ui,
+            "Every change here changes the network's shape and needs a fresh population.",
         );
         ui.add_space(6.0);
         if ui.button("Reset sensors").clicked() {
@@ -337,6 +449,13 @@ impl App {
 
     fn tab_evolution(&mut self, ui: &mut Ui) {
         heading(ui, "Brain");
+        ComboBox::from_label("hidden activation")
+            .selected_text(self.cfg.evo.activation.label())
+            .show_ui(ui, |ui| {
+                for a in crate::brain::Activation::ALL {
+                    ui.selectable_value(&mut self.cfg.evo.activation, a, a.label());
+                }
+            });
         let mut remove = None;
         for (i, h) in self.cfg.evo.hidden.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -529,6 +648,42 @@ impl App {
             ui.label(RichText::new(format!("Track not applied: {e}")).color(Color32::LIGHT_RED));
         }
 
+        ui.add(free_slider(&mut self.cfg.track.hills, 0.0..=40.0).suffix(" m").text("hills"))
+            .on_hover_text("Height from the lowest to the highest point. Climbs slow the cars, crests unload the tires.");
+        ui.add(
+            free_slider(&mut self.cfg.track.banking, -5.0..=30.0)
+                .suffix(" deg")
+                .text("banking"),
+        )
+        .on_hover_text(
+            "Banking in the tightest corners, less in gentle ones, inside always lower.",
+        );
+
+        heading(ui, "Conditions");
+        let v = &mut self.cfg.env;
+        ui.add(free_slider(&mut v.wetness, 0.0..=1.0).text("wetness"))
+            .on_hover_text(
+                "0 = dry, 1 = soaking. Takes up to 40% of the grip and cools the tires faster.",
+            );
+        ui.add(free_slider(&mut v.track_grip, 0.5..=1.5).text("track grip"))
+            .on_hover_text("Dusty green track below 1, rubbered-in racing line above.");
+        ui.add(
+            free_slider(&mut v.ambient_temp, -10.0..=45.0)
+                .suffix(" C")
+                .text("air temperature"),
+        );
+        ui.add(
+            free_slider(&mut v.wind_speed, 0.0..=30.0)
+                .suffix(" m/s")
+                .text("wind"),
+        );
+        ui.add(
+            free_slider(&mut v.wind_dir_deg, -180.0..=180.0)
+                .suffix(" deg")
+                .text("wind direction"),
+        );
+        note(ui, "Conditions apply to the realistic model.");
+
         if self.editor.active {
             self.editor_controls(ui);
         }
@@ -640,6 +795,9 @@ impl App {
                 }
             });
         ui.checkbox(&mut v.wedge, "Field-of-view cone on the selected car");
+        ui.checkbox(&mut v.dashboard, "Dashboard for the selected car");
+        ui.checkbox(&mut v.wheels, "Selected car's wheels (grip in use)");
+        ui.checkbox(&mut v.skids, "Skid marks");
         ui.checkbox(&mut v.hits, "Hit points");
 
         heading(ui, "Cars and track");
@@ -654,7 +812,7 @@ impl App {
 
         heading(ui, "Developer overlays");
         ui.checkbox(&mut v.vectors, "Velocity and heading vectors");
-        ui.checkbox(&mut v.collision, "Collision circle and centerline link");
+        ui.checkbox(&mut v.collision, "Collision shape and centerline link");
         ui.checkbox(&mut v.centerline, "Track centerline");
         ui.checkbox(&mut v.checkpoints, "Progress checkpoints");
 
@@ -709,8 +867,8 @@ impl App {
                 );
                 row("heading", format!("{:.0} deg", car.heading.to_degrees()));
                 row(
-                    "steer / throttle",
-                    format!("{:+.2} / {:+.2}", car.steer, car.throttle),
+                    "steer / gas / brake",
+                    format!("{:+.2} / {:.2} / {:.2}", car.steer, car.gas, car.brake),
                 );
                 row(
                     "progress",
@@ -727,6 +885,50 @@ impl App {
                     format!("{:+.1}", track.lateral_offset(car.pos, car.idx)),
                 );
                 row("age", format!("{:.2} s", car.age));
+                if cfg.car.physics == PhysicsModel::Realistic {
+                    let g = crate::physics::GRAVITY;
+                    row(
+                        "g-force (fwd / side)",
+                        format!("{:+.2} / {:+.2}", car.chassis.ax / g, car.chassis.ay / g),
+                    );
+                    row(
+                        "yaw rate",
+                        format!("{:+.0} deg/s", car.yaw_rate.to_degrees()),
+                    );
+                    let km_h = car.speed() * crate::physics::METERS_PER_UNIT * 3.6;
+                    row("speed (real)", format!("{km_h:.0} km/h"));
+                    let ch = &car.chassis;
+                    row(
+                        "gear / engine",
+                        format!(
+                            "{}  {:.0} rpm  {:+.0} Nm",
+                            ch.gear + 1,
+                            ch.rpm,
+                            ch.engine_torque
+                        ),
+                    );
+                    row("fuel", format!("{:.2} kg", ch.fuel));
+                    row(
+                        "roll / pitch",
+                        format!(
+                            "{:+.2} / {:+.2} deg",
+                            ch.roll.to_degrees(),
+                            ch.pitch.to_degrees()
+                        ),
+                    );
+                    row(
+                        "road slope / bank",
+                        format!(
+                            "{:+.1}% / {:+.1} deg  at {:.1} m",
+                            track.grade[car.idx] * 100.0,
+                            track.bank[car.idx].to_degrees(),
+                            track.height[car.idx]
+                        ),
+                    );
+                }
+                if cfg.race.walls == Walls::Bounce {
+                    row("wall hits", format!("{}", car.wall_hits));
+                }
                 row("fitness", format!("{:.0}", car.fitness(track, cfg)));
                 row(
                     "laps done",
@@ -771,6 +973,44 @@ impl App {
                     );
                 });
         }
+        if cfg.car.physics == PhysicsModel::Realistic {
+            heading(ui, "Tires");
+            egui::Grid::new("tires")
+                .num_columns(2)
+                .spacing([14.0, 3.0])
+                .show(ui, |ui| {
+                    for (k, name) in ["front left", "front right", "rear left", "rear right"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let t = car.chassis.tires[k];
+                        ui.label(RichText::new(*name).weak());
+                        ui.monospace(format!(
+                            "{:>4.1} kN  grip {:>3.0}%  {:>3.0} C  wear {:>2.0}%",
+                            t.load / 1000.0,
+                            t.usage * 100.0,
+                            t.temp,
+                            t.wear * 100.0
+                        ));
+                        ui.end_row();
+                        ui.label("");
+                        ui.monospace(format!(
+                            "slip {:+5.1} deg  ratio {:+.2}  brake {:.0} C  {}",
+                            t.slip.to_degrees(),
+                            t.slip_ratio,
+                            t.brake_temp,
+                            t.surface.label()
+                        ));
+                        ui.end_row();
+                        ui.label("");
+                        ui.monospace(format!(
+                            "{:.0} kPa  camber {:+.1} deg",
+                            t.pressure, t.camber
+                        ));
+                        ui.end_row();
+                    }
+                });
+        }
         heading(ui, "Sensors");
         for (i, &d) in car.sensors.iter().enumerate() {
             bar(
@@ -781,13 +1021,17 @@ impl App {
                 crate::render::proximity_color(d, 255),
             );
         }
+        heading(ui, "Telemetry");
+        self.telemetry_plots(ui);
         heading(ui, "Outputs");
+        let io = car.brain.io();
         if let Some(out) = car.acts.last() {
-            bar(ui, "steer", out[0], true, ORANGE);
-            bar(ui, "throttle", out[1], true, ORANGE);
+            for (name, &v) in io.output_names().iter().zip(out) {
+                bar(ui, name, v, true, ORANGE);
+            }
         }
         heading(ui, "Network");
-        network_diagram(ui, car, cfg.sensors.rays);
+        network_diagram(ui, car, &io);
 
         heading(ui, "Performance");
         egui::Grid::new("perf")
@@ -814,7 +1058,7 @@ impl App {
                 );
                 row(
                     "rays per step",
-                    format!("{}", self.world.alive_count() * self.world.rays),
+                    format!("{}", self.world.alive_count() * self.world.io.rays),
                 );
                 row("track points", format!("{}", track.n()));
             });
@@ -825,6 +1069,55 @@ impl App {
         if save {
             self.save_brain(&car.brain, &format!("car{}", car.id));
         }
+    }
+
+    /// Speed and pedals over the last seconds, and every g-force the car pulled (its friction
+    /// circle, as far as the driver has explored it).
+    fn telemetry_plots(&self, ui: &mut Ui) {
+        let s = &self.telemetry.samples;
+        if s.len() < 2 {
+            note(ui, "Collecting...");
+            return;
+        }
+        let pick = |i: usize, scale: f64| -> Vec<[f64; 2]> {
+            s.iter()
+                .map(|v| [v[0] as f64, v[i] as f64 * scale])
+                .collect()
+        };
+        Plot::new("speed_trace")
+            .height(90.0)
+            .allow_scroll(false)
+            .show_x(false)
+            .show(ui, |p| {
+                p.line(Line::new("km/h", pick(1, 1.0)).color(ORANGE));
+            });
+        Plot::new("pedal_trace")
+            .height(70.0)
+            .allow_scroll(false)
+            .include_y(-1.0)
+            .include_y(1.0)
+            .legend(Legend::default())
+            .show(ui, |p| {
+                p.line(Line::new("gas", pick(4, 1.0)).color(Color32::LIGHT_GREEN));
+                p.line(Line::new("brake", pick(5, -1.0)).color(Color32::LIGHT_RED));
+                p.line(Line::new("steer", pick(6, 1.0)).color(BLUE));
+            });
+        let gg: Vec<[f64; 2]> = s.iter().map(|v| [-v[3] as f64, v[2] as f64]).collect();
+        Plot::new("gg")
+            .height(160.0)
+            .data_aspect(1.0)
+            .allow_scroll(false)
+            .include_x(-2.0)
+            .include_x(2.0)
+            .include_y(-2.0)
+            .include_y(2.0)
+            .show(ui, |p| {
+                p.points(egui_plot::Points::new("g", gg).radius(1.5).color(ORANGE));
+            });
+        note(
+            ui,
+            "g-g: sideways (x) against forward (y). The edge of the cloud is the car's grip.",
+        );
     }
 
     pub fn bottom_panel(&mut self, ui: &mut Ui) {
@@ -886,6 +1179,182 @@ impl App {
     }
 }
 
+fn arcade_settings(ui: &mut Ui, c: &mut CarCfg) {
+    heading(ui, "Performance");
+    ui.add(free_slider(&mut c.max_speed, 80.0..=2000.0).text("top speed"));
+    ui.add(free_slider(&mut c.accel, 40.0..=2000.0).text("acceleration"));
+    ui.add(free_slider(&mut c.brake, 40.0..=4000.0).text("braking"));
+    heading(ui, "Handling");
+    ui.add(free_slider(&mut c.turn_rate, 0.4..=12.0).text("turn rate"));
+    ui.add(
+        free_slider(&mut c.grip, 0.5..=100.0)
+            .logarithmic(true)
+            .text("grip"),
+    )
+    .on_hover_text("How fast sideways velocity is killed. Low = drifty, high = on rails.");
+}
+
+fn realistic_settings(ui: &mut Ui, p: &mut RealCarCfg) {
+    let (power, at) = p.peak_power();
+    note(
+        ui,
+        &format!(
+            "{:.0} hp at {:.0} rpm, top speed {:.0} km/h, {:.0} hp per tonne",
+            power / 745.7,
+            at,
+            p.top_speed() * 3.6,
+            power / 745.7 / (p.mass + p.fuel) * 1000.0
+        ),
+    );
+    ui.collapsing("Engine", |ui| {
+        ui.add(free_slider(&mut p.peak_torque, 50.0..=1500.0).suffix(" Nm").text("peak torque"));
+        ui.add(free_slider(&mut p.peak_torque_rpm, 1000.0..=15000.0).text("at rpm"));
+        ui.add(free_slider(&mut p.redline_rpm, 3000.0..=20000.0).text("redline rpm"));
+        ui.add(free_slider(&mut p.idle_rpm, 500.0..=3000.0).text("idle rpm"));
+        ui.add(free_slider(&mut p.torque_at_idle, 0.1..=1.0).text("torque at idle (share)"));
+        ui.add(free_slider(&mut p.torque_at_redline, 0.1..=1.0).text("torque at redline (share)"));
+        ui.add(free_slider(&mut p.engine_braking, 0.0..=300.0).suffix(" Nm").text("engine braking"))
+            .on_hover_text("Drag of a closed throttle. Lifting mid-corner shifts weight forward and can rotate the car.");
+        ui.add(free_slider(&mut p.engine_inertia, 0.05..=1.0).text("engine inertia"));
+    });
+    ui.collapsing("Gearbox and drivetrain", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("gears");
+            let mut n = p.gears.len();
+            if ui.add(DragValue::new(&mut n).range(1..=12)).changed() {
+                let last = p.gears.last().copied().unwrap_or(1.0);
+                p.gears.resize(n, last * 0.85);
+            }
+        });
+        for (i, g) in p.gears.iter_mut().enumerate() {
+            ui.add(free_slider(g, 0.4..=5.0).text(format!("gear {}", i + 1)));
+        }
+        ui.add(free_slider(&mut p.final_drive, 1.5..=8.0).text("final drive"));
+        ui.add(free_slider(&mut p.shift_rpm, 2000.0..=20000.0).text("shift up at rpm"));
+        ui.add(
+            free_slider(&mut p.shift_time, 0.0..=0.5)
+                .suffix(" s")
+                .text("shift time"),
+        );
+        ui.add(free_slider(&mut p.drivetrain_efficiency, 0.6..=1.0).text("efficiency"));
+        ComboBox::from_id_salt("drive")
+            .selected_text(p.drive.label())
+            .show_ui(ui, |ui| {
+                for d in Drive::ALL {
+                    ui.selectable_value(&mut p.drive, d, d.label());
+                }
+            });
+        ui.add_enabled(
+            p.drive == Drive::All,
+            free_slider(&mut p.awd_front, 0.0..=1.0).text("torque to front"),
+        );
+        ComboBox::from_id_salt("diff")
+            .selected_text(p.differential.label())
+            .show_ui(ui, |ui| {
+                for d in Differential::ALL {
+                    ui.selectable_value(&mut p.differential, d, d.label());
+                }
+            });
+        let lsd = p.differential == Differential::Limited;
+        ui.add_enabled(
+            lsd,
+            free_slider(&mut p.lsd_preload, 0.0..=500.0)
+                .suffix(" Nm")
+                .text("LSD preload"),
+        );
+        ui.add_enabled(
+            lsd,
+            free_slider(&mut p.lsd_ramp, 0.0..=1.0).text("LSD ramp"),
+        );
+    });
+    ui.collapsing("Mass, fuel and brakes", |ui| {
+        ui.add(free_slider(&mut p.mass, 300.0..=3000.0).suffix(" kg").text("mass (no fuel)"));
+        ui.add(free_slider(&mut p.fuel, 0.0..=150.0).suffix(" kg").text("fuel at start"));
+        ui.add(free_slider(&mut p.fuel_use, 150.0..=500.0).suffix(" g/kWh").text("fuel use"));
+        ui.add(free_slider(&mut p.max_brake_g, 0.3..=5.0).suffix(" g").text("brake force"));
+        ui.checkbox(&mut p.abs, "ABS (anti-lock brakes)");
+        ui.checkbox(&mut p.traction_control, "traction control");
+        ui.add(free_slider(&mut p.brake_fade_temp, 300.0..=1200.0).suffix(" C").text("brake fade from"))
+            .on_hover_text("Brakes heat up with every stop and cool in the airflow. Past this they lose bite.");
+        ui.add(free_slider(&mut p.brake_fade, 0.0..=0.5).text("fade per 100 C"));
+        ui.add(free_slider(&mut p.brake_front, 0.0..=1.0).text("brake bias (front)"))
+            .on_hover_text("Too far forward locks the fronts (no steering), too far back spins the car under braking.");
+    });
+    ui.collapsing("Tires", |ui| {
+        ui.add(free_slider(&mut p.tire_grip, 0.3..=3.0).text("grip (friction)"))
+            .on_hover_text("Peak friction coefficient. Road tires ~1.0, racing slicks ~1.5.");
+        ui.add(free_slider(&mut p.load_sensitivity, 0.0..=0.5).text("load sensitivity"))
+            .on_hover_text("How much grip per kilo drops as a tire is pressed harder. Makes weight transfer cost grip.");
+        ui.add(free_slider(&mut p.tire_stiffness, 4.0..=20.0).text("cornering stiffness (B)"));
+        ui.add(free_slider(&mut p.tire_shape, 1.1..=2.2).text("cornering shape (C)"));
+        ui.add(free_slider(&mut p.tire_curvature, -2.0..=1.0).text("cornering falloff (E)"));
+        ui.add(free_slider(&mut p.long_stiffness, 4.0..=25.0).text("traction stiffness (B)"));
+        ui.add(free_slider(&mut p.long_shape, 1.1..=2.2).text("traction shape (C)"));
+        ui.add(free_slider(&mut p.long_curvature, -2.0..=1.0).text("traction falloff (E)"));
+        ui.add(free_slider(&mut p.tire_radius, 0.2..=0.6).suffix(" m").text("radius"));
+        ui.add(free_slider(&mut p.wheel_inertia, 0.3..=5.0).text("wheel inertia"));
+        ui.add(free_slider(&mut p.relaxation_length, 0.0..=1.5).suffix(" m").text("relaxation length"))
+            .on_hover_text("How far a tire rolls before its cornering force catches up with a new slip angle.");
+        ui.add(free_slider(&mut p.tire_start_temp, 0.0..=120.0).suffix(" C").text("start temperature"))
+            .on_hover_text("Cold tires have less grip until they warm up. Tire warmers start them near optimal.");
+        ui.add(free_slider(&mut p.tire_optimal_temp, 40.0..=130.0).suffix(" C").text("optimal temperature"));
+        ui.add(free_slider(&mut p.tire_temp_window, 10.0..=100.0).suffix(" C").text("temperature window"));
+        ui.add(free_slider(&mut p.tire_heating, 0.0..=5.0).text("heating rate"));
+        ui.add(free_slider(&mut p.tire_pressure, 50.0..=350.0).suffix(" kPa").text("cold pressure"))
+            .on_hover_text("Set cold at the air temperature; it rises as the tire heats (gas law).");
+        ui.add(free_slider(&mut p.tire_pressure_optimal, 50.0..=400.0).suffix(" kPa").text("best hot pressure"));
+        ui.add(free_slider(&mut p.pressure_sensitivity, 0.0..=5.0).text("pressure sensitivity"));
+        ui.add(free_slider(&mut p.camber_front, -8.0..=3.0).suffix(" deg").text("camber front"))
+            .on_hover_text("Negative = top of the wheel leans in. Body roll eats into it, so race cars run a lot.");
+        ui.add(free_slider(&mut p.camber_rear, -8.0..=3.0).suffix(" deg").text("camber rear"));
+        ui.add(free_slider(&mut p.camber_recovery, 0.0..=1.0).text("camber recovery"))
+            .on_hover_text("Share of body roll the suspension geometry cancels out of the camber.");
+        ui.add(free_slider(&mut p.camber_optimal, -5.0..=1.0).suffix(" deg").text("best camber"));
+        ui.add(free_slider(&mut p.camber_sensitivity, 0.0..=30.0).text("camber sensitivity"));
+        ui.add(free_slider(&mut p.camber_stiffness, 0.0..=2.0).text("camber thrust"));
+        ui.add(free_slider(&mut p.tire_wear, 0.0..=20.0).text("wear rate"));
+    });
+    ui.collapsing("Aerodynamics", |ui| {
+        ui.add(
+            free_slider(&mut p.cd_a, 0.2..=2.0)
+                .suffix(" m2")
+                .text("drag (CdA)"),
+        );
+        ui.add(
+            free_slider(&mut p.cl_a, -1.0..=6.0)
+                .suffix(" m2")
+                .text("downforce (ClA)"),
+        )
+        .on_hover_text(
+            "Grip that grows with speed squared: fast corners get easier, slow ones don't.",
+        );
+        ui.add(free_slider(&mut p.aero_front, 0.0..=1.0).text("aero balance (front)"));
+        ui.add(free_slider(&mut p.aero_pitch_shift, 0.0..=0.2).text("balance shift per deg pitch"))
+            .on_hover_text("Nose-down pitch under braking pulls the downforce forward.");
+        ui.add(free_slider(&mut p.rolling_resistance, 0.0..=0.05).text("rolling resistance"));
+    });
+    ui.collapsing("Chassis, steering and suspension", |ui| {
+        ui.add(free_slider(&mut p.max_steer_deg, 5.0..=45.0).suffix(" deg").text("steering lock"));
+        ui.add(free_slider(&mut p.ackermann, 0.0..=1.0).text("Ackermann"))
+            .on_hover_text("How much tighter the inside front wheel turns. 0 = parallel steer.");
+        ui.add(free_slider(&mut p.weight_front, 0.2..=0.8).text("weight on front"));
+        ui.add(free_slider(&mut p.cg_height, 0.1..=1.5).suffix(" m").text("centre of gravity height"))
+            .on_hover_text("Higher = more weight transfer under braking, acceleration and cornering.");
+        ui.add(free_slider(&mut p.roll_gradient, 0.2..=6.0).suffix(" deg/g").text("roll per g"))
+            .on_hover_text("Body roll per g of cornering: sets the springs and anti-roll bars. Race cars ~1.5, road cars 3-4.");
+        ui.add(free_slider(&mut p.pitch_gradient, 0.1..=4.0).suffix(" deg/g").text("pitch per g"));
+        ui.add(free_slider(&mut p.roll_center_height, 0.0..=0.4).suffix(" m").text("roll centre height"))
+            .on_hover_text("Load through the roll centres reaches the tires at once; the rest goes through springs and dampers.");
+        ui.add(free_slider(&mut p.suspension_damping, 0.1..=2.0).text("damping ratio"))
+            .on_hover_text("Below 1 the body overshoots and settles, above 1 it's slow and calm.");
+        ui.add(free_slider(&mut p.roll_front, 0.0..=1.0).text("roll stiffness (front)"))
+            .on_hover_text("Share of cornering weight transfer on the front axle. More front = more understeer.");
+    });
+    if ui.button("GT3 defaults").clicked() {
+        *p = RealCarCfg::default();
+    }
+}
+
 /// Horizontal bar for a value in [0, 1] (or [-1, 1] when `signed`).
 fn bar(ui: &mut Ui, label: &str, v: f32, signed: bool, color: Color32) {
     ui.horizontal(|ui| {
@@ -926,7 +1395,7 @@ fn bar(ui: &mut Ui, label: &str, v: f32, signed: bool, color: Color32) {
 
 /// Layered diagram of the selected car's brain: node colour is activation, edge colour and
 /// thickness are weight sign and size.
-fn network_diagram(ui: &mut Ui, car: &Car, rays: usize) {
+fn network_diagram(ui: &mut Ui, car: &Car, io: &crate::sensors::Layout) {
     let layers = &car.brain.layers;
     let (resp, painter) = ui.allocate_painter(vec2(ui.available_width(), 250.0), Sense::hover());
     let rect = resp
@@ -976,14 +1445,7 @@ fn network_diagram(ui: &mut Ui, car: &Car, rays: usize) {
         }
     }
     let font = FontId::monospace(9.5);
-    for i in 0..layers[0] {
-        let name = if i < rays {
-            format!("r{i}")
-        } else if i == rays {
-            "spd".to_string()
-        } else {
-            "slip".to_string()
-        };
+    for (i, name) in io.input_names().into_iter().enumerate().take(layers[0]) {
         painter.text(
             node(0, i) - vec2(radius + 4.0, 0.0),
             Align2::RIGHT_CENTER,
@@ -992,11 +1454,11 @@ fn network_diagram(ui: &mut Ui, car: &Car, rays: usize) {
             Color32::GRAY,
         );
     }
-    for (i, name) in ["steer", "thr"].iter().enumerate() {
+    for (i, name) in io.output_names().iter().enumerate() {
         painter.text(
             node(cols - 1, i) + vec2(radius + 4.0, 0.0),
             Align2::LEFT_CENTER,
-            *name,
+            name,
             font.clone(),
             Color32::GRAY,
         );

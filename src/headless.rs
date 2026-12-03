@@ -18,6 +18,23 @@ pub fn run(
         cfg.race.population,
         cfg.layers()
     );
+    let car = match cfg.car.physics {
+        crate::config::PhysicsModel::Arcade => "arcade physics".to_string(),
+        crate::config::PhysicsModel::Realistic => {
+            let (power, _) = cfg.car.real.peak_power();
+            format!(
+                "realistic physics, {:.0} kg, {:.0} hp, top {:.0} km/h",
+                cfg.car.real.mass,
+                power / 745.7,
+                cfg.car.real.top_speed() * 3.6
+            )
+        }
+    };
+    println!(
+        "{car}, {} walls, wetness {:.1}",
+        cfg.race.walls.label().to_lowercase(),
+        cfg.env.wetness
+    );
     let mut world = World::new(&cfg, track);
     if let Some(path) = load {
         let brain = Brain::load(&path)?;

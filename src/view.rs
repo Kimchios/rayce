@@ -146,6 +146,12 @@ pub struct ViewOpts {
     pub labels: bool,
     pub hud: bool,
     pub plots: bool,
+    /// Gauges for the selected car: speed, gear, revs, pedals, g-forces, tires.
+    pub dashboard: bool,
+    /// The selected car's wheels, steered and coloured by how much grip they use.
+    pub wheels: bool,
+    /// Marks left where tires slide.
+    pub skids: bool,
 }
 
 impl Default for ViewOpts {
@@ -165,6 +171,9 @@ impl Default for ViewOpts {
             labels: false,
             hud: true,
             plots: true,
+            dashboard: true,
+            wheels: true,
+            skids: true,
         }
     }
 }

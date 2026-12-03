@@ -39,26 +39,56 @@ All of it is in the left panel and applies live, except where noted.
 
 | Tab | What's in it |
 | --- | --- |
-| **Race** | training mode, endless mode, cars, time limit, stall timeout, laps, finish and speed bonus, seed, save/load config and brains |
-| **Car** | top speed, acceleration, braking, turn rate, grip (drifty to on rails), input response, size |
-| **Sensors** | ray count, field of view (up to 360 deg), range |
-| **Evolution** | hidden layers, selection, elitism, crossover, mutation rate, strength and spread, fresh random brains, adaptive mutation, how many weak drivers get replaced |
-| **Track** | six presets, seeded random tracks, road width, the editor |
-| **View** | camera, which cars show rays, FOV cone, ghost, racing line, trails, overlays |
+| **Race** | training mode, endless mode, cars, time limit, stall timeout, laps, walls (crash, bounce with bounciness and wall friction, or runoff with kerbs, grass and a barrier), finish and speed bonus, seed, save/load config and brains |
+| **Car** | physics model (realistic or arcade), seven car presets, and every realistic setting: engine torque curve, gearbox and shift points, drive layout and differential, mass and fuel, brakes, ABS, traction control, tires (grip, Pacejka curves, temperature window, heating, wear), aerodynamics, steering lock and Ackermann, weight distribution, centre of gravity, suspension frequency and damping, roll balance. Arcade: top speed, acceleration, braking, turn rate, grip |
+| **Sensors** | ray count, field of view (up to 360 deg), range, and extra inputs: speed, slide, yaw rate, g-forces, road direction at points ahead, position on the road, tire grip in use, engine speed and gear, wall or grass contact. Outputs: separate gas and brake pedals, memory cells |
+| **Evolution** | hidden layers and their activation (tanh, ReLU, leaky ReLU, softsign), selection, elitism, crossover, mutation rate, strength and spread, fresh random brains, adaptive mutation, how many weak drivers get replaced |
+| **Track** | six presets, seeded random tracks, road width, hills, banking, the editor, conditions (wetness, track grip, air temperature, wind) |
+| **View** | camera, which cars show rays, FOV cone, dashboard, wheels, skid marks, ghost, racing line, trails, overlays |
 
-Ray count and hidden layers change the shape of the network, so they need a fresh population (a button shows up in the top bar). Changing the track keeps your evolved brains and drops them on the new road. Speed goes from 0.1x to 64x, and turbo runs as fast as each frame allows.
+Sensors, outputs, hidden layers and the activation change the shape of the network, so they need a fresh population (a button shows up in the top bar). Changing the track keeps your evolved brains and drops them on the new road. Speed goes from 0.1x to 64x, and turbo runs as fast as each frame allows.
 
 Sliders take typed values past their range. The hard limits are 20,000 cars, 1,000 rays, 1,024 neurons per layer and 16 hidden layers.
 
+### Car physics
+
+The realistic model (the default) is a rigid body on four wheels that each spin on their own, stepped at 120 Hz:
+
+| Part | What it does |
+| --- | --- |
+| **Engine** | torque curve from idle through its peak to the redline, rev limiter, engine braking on a closed throttle, clutch slip when pulling away, fuel burned by output (the car gets lighter) |
+| **Drivetrain** | gearbox that shifts on road speed (with a moment of no drive per shift), final drive, losses, rear/front/all-wheel drive, open, limited-slip or locked differentials |
+| **Tires** | slip ratio and slip angle through Pacejka magic-formula curves, combined in a friction ellipse: too much power spins the wheels, too much brake locks them and a locked front stops steering. Cornering force builds up over the tire's relaxation length. Grip drops with load, peaks in a temperature window, and fades as the tire wears. Tires heat from sliding and flexing and cool in the airflow. Pressure is set cold and rises with temperature (gas law); away from its best hot pressure the tire loses grip, and softer tires corner stiffer and roll heavier. Camber (static per axle, changed by body roll, partly recovered by the geometry) shifts grip through the MF-Tyre PDY3 term and adds camber thrust. Curve shapes follow published MF-Tyre fits |
+| **Brakes** | front/rear bias, discs that heat with every stop, cool in the airflow, and fade when they get too hot |
+| **Driver aids** | ABS backs off a wheel that starts to lock, traction control trims torque while the driven wheels spin |
+| **Chassis** | the body rolls and pitches on springs, anti-roll bars and dampers (stiffness from the roll and pitch per g you set, inertia from the car's size). Load reaches the tires partly through the roll centres at once and partly through the springs, split front/rear by the roll balance; an inside wheel can lift. Ackermann steering |
+| **Air and track** | drag and downforce growing with speed squared (the balance moves forward as the nose dives under braking), wind, rolling resistance, wetness, track grip, ambient temperature; kerbs and grass under each wheel in runoff mode. Tracks have hills (gravity slows climbs and speeds descents, crests lighten the car, dips press it down) and banked corners (gravity pulls toward the inside, cornering presses the car into the banking) |
+
+A world unit is 0.175 m, so the default car is 4.55 m long and the default road 16.8 m wide. Presets: GT3 race car, Formula (open wheeler), hot hatch, drift car, rally car, racing kart, muscle car. They do 0-100 km/h and top speed about like the real thing (a test checks it).
+
+Walls can crash the car (default), bounce it (impulses with restitution, Coulomb friction while scraping, spin from off-centre hits), or give way to runoff: kerbs, then grass with half the grip and lots of drag, then a barrier. With bouncing walls the cars find the wall-ride trick on their own: on Speedway they lap in about 25 s against 35 s with crash walls.
+
+### Drive it yourself
+
+Press `P` (or *Drive yourself*) to put a car of your own on the track, on the same physics as everyone else. Arrows or WASD. The dashboard and inspector follow your car, and your best lap shows next to the AI's record.
+
 ### Presets
 
-`configs/hyper.json` is the "lots of cars, tuned" setup: 2,500 cars, 31 rays, a `33 -> 32 -> 16 -> 2` network, and the replacement rules below. Load it from the Race tab (*Load preset config*), or start with it:
+Example setups live in `configs/`. Load one from the Race tab (*Load preset config*), or start with it:
 
 ```bash
-cargo run --release -- --config configs/hyper.json
+cargo run --release -- --config configs/wall-ride.json
 ```
 
-Save your own with *Save config*, or print the current settings with `--dump-config`.
+| File | What it is |
+| --- | --- |
+| `wall-ride.json` | GT3 cars with bouncing walls: watch them learn to lean on the wall through corners |
+| `formula-wet.json` | Formula cars on wet-weather tires, on a wet Grand Prix track with kerbs, grass and a barrier |
+| `karts.json` | racing karts on Clover, runoff walls |
+| `drift.json` | drift cars on Serpentine with bouncing walls |
+| `arcade.json` | the original arcade physics, 1,000 cars |
+
+Save your own with *Save config*, or print the current settings with `--dump-config` (combine with `--car`, `--walls`, `--wet` to make new ones).
 
 ### What actually matters
 
@@ -108,8 +138,9 @@ It's on by default. Turn it off in the Race tab, change the patience there, or h
 | You get | |
 | --- | --- |
 | **Sensors** | translucent FOV cone that stops at the road edges, rays coloured red (close) to green (far), hit points |
-| **Car** | collision circle, velocity and heading vectors, link to the nearest centerline point |
-| **Inspector** | live telemetry, per-ray distances, steering and throttle bars |
+| **Car** | wheels coloured by grip use, collision circle, velocity and heading vectors, link to the nearest centerline point |
+| **Dashboard** | speed, gear and revs, pedals and steering, a g-g circle, the four tires' temperature and grip, ABS and TC lights |
+| **Inspector** | live telemetry (speed, g-forces, gear, revs, fuel, each tire's load, grip use, temperature, wear, slip and surface), speed, pedal and g-g plots, per-ray distances, every output |
 | **Network diagram** | node colour is activation, edge colour and thickness are weight sign and size |
 | **Performance** | frame time, sim steps per second, rays cast per step |
 
@@ -131,6 +162,7 @@ Click the loop to add a point, drag to reshape, right-click a point to delete it
 | `.` | step once (while paused) |
 | `R` | restart the generation |
 | `T` | turbo |
+| `P` | drive a car yourself (arrows or WASD), racing the AI on the same physics |
 | `F` | fit the track in view |
 | `F1` | developer mode |
 
@@ -140,9 +172,10 @@ Drag to pan, scroll to zoom, click a car to select it. In the editor: click adds
 
 | Stage | What happens |
 | --- | --- |
-| **Sense** | each car casts a fan of rays at the road edges. The network gets one normalised distance per ray, plus forward speed and sideways slip |
-| **Think** | a small tanh network, `rays + 2 -> 10 -> 8 -> 2` by default (31 rays). Outputs are steering and throttle in [-1, 1]. Negative throttle brakes, cars never reverse |
-| **Drive** | 60 Hz fixed step. Drag is tuned so full throttle hits your top speed. Sideways speed decays at the grip rate, so low grip really drifts |
+| **Sense** | each car casts a fan of rays at the road edges. The network gets one normalised distance per ray, plus whichever extra inputs are on (by default speed, slide, yaw rate, g-forces, the road's direction at three points ahead, and tire grip in use) |
+| **Think** | a small network, `41 -> 10 -> 8 -> 2` by default (31 rays plus 10 other inputs). Hidden neurons use tanh, ReLU, leaky ReLU or softsign; outputs are tanh. Outputs are steering and throttle (negative brakes), or separate gas and brake pedals, plus optional memory cells fed back next step. Cars never reverse |
+| **Drive** | 60 Hz fixed step. **Realistic** (default): the full vehicle model described under [Car physics](#car-physics), at 120 Hz. **Arcade**: drag tuned so full throttle hits your top speed, sideways speed decays at the grip rate |
+| **Walls** | crash: touching a wall ends the attempt. Bounce: walls are solid. The car's corners are pushed back onto the road, it bounces with your restitution, and Coulomb friction makes scraping cost speed in proportion to how hard it's pressed into the wall. Hits on one corner spin the car. Cars can learn to lean on a wall through a corner, like Ross Chastain's last-lap wall ride at Martinsville in 2022 |
 | **Score** | fitness is distance along the centerline. Cars that finish get a bonus that grows the earlier they finish, which is what pushes them from "can finish" to "finishes fast" |
 | **Evolve** | continuous: each car keeps its best brain and tweaks it, with a step size that grows when a tweak works and shrinks when it doesn't. Generational: the top cars survive unchanged and the rest are bred with selection, crossover and Gaussian mutation, plus a few fresh random brains |
 | **Tracks** | a closed centripetal Catmull-Rom spline resampled into evenly spaced points. Anything that folds over itself gets rejected |
@@ -151,7 +184,7 @@ Same seed and same settings give the exact same run.
 
 ### Numbers
 
-Measured on an M3 Pro. Headless, 1,000 cars all driving with 31 rays: about 775 simulation steps a second, roughly 0.8 million car-steps a second. The window holds 120 fps (my display's limit) at normal speed with 5,000 cars on screen. Cars update in parallel with `rayon`, and the road and every car are drawn as one mesh each.
+Measured on an M3 Pro. 2,000 cars all driving with 31 rays and the realistic model: about 1,500 simulation steps a second, roughly 3 million car-steps a second (arcade physics is a little faster). One car step costs about 2.6 µs on one core: 1.0 µs for the rays, 1.1 µs for the vehicle model, 0.25 µs for the brain. Each car casts its whole ray fan in one pass over the nearby road edges, and each edge is only tested against the one to three rays pointing at it. The window holds 120 fps (my display's limit) at normal speed with 5,000 cars on screen. Cars update in parallel with `rayon`, and the road and every car are drawn as one mesh each. `cargo test --release bench -- --ignored --nocapture` prints the benchmarks.
 
 <details>
 <summary><b>Command line</b></summary>
@@ -165,6 +198,10 @@ Measured on an M3 Pro. Headless, 1,000 cars all driving with 31 rays: about 775 
 | `--config <file>` | load settings from JSON |
 | `--track <name>` | `oval`, `speedway`, `clover`, `bean`, `serpentine`, `grandprix`, or `random:<seed>` |
 | `--mode <name>` | `continuous` (default) or `generational` |
+| `--car <name>` | realistic car preset: `gt3`, `formula`, `hothatch`, `drift`, `rally`, `kart`, `muscle` |
+| `--physics <name>` | `realistic` (default) or `arcade` |
+| `--walls <name>` | `crash` (default), `bounce` or `runoff` |
+| `--wet <0..1>` | track wetness |
 | `--pop <N>` | population size |
 | `--dump-config` | print the effective settings as JSON and exit |
 | `--seed <N>` | RNG seed |
@@ -192,8 +229,11 @@ cargo run --release -- --headless --track random:42 --pop 500 --gens 60 --save-b
 | --- | --- |
 | `main.rs` | CLI and startup |
 | `config.rs` | every setting, serde-serializable |
-| `brain.rs` | the network, mutation, crossover, save/load |
-| `car.rs` | physics, sensors, race bookkeeping |
+| `brain.rs` | the network, activations, mutation, crossover, save/load |
+| `sensors.rs` | which inputs and outputs a brain is wired to |
+| `physics.rs` | the realistic vehicle model, surfaces, walls |
+| `presets.rs` | ready-made cars |
+| `car.rs` | arcade physics, sensing, inputs, race bookkeeping |
 | `track.rs` | spline tracks, validation, presets, raycasts |
 | `evolution.rs` | selection, breeding, per-car lineages, culling |
 | `ladder.rs` | endless mode: when a track counts as mastered, and the next one |
@@ -215,10 +255,21 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 ## Limits
 
-- Lap times plateau. On Speedway every run lands on about 15.0 s, which is as fast as this track and these car settings allow. To go faster, change the car (top speed, acceleration, grip) and they re-adapt. Endless mode is there for the rest.
+- Lap times plateau. On Speedway arcade cars land on about 15.0 s and realistic GT3 cars somewhere past 30 s, as fast as the track and the car allow. To go faster, change the car and they re-adapt. Endless mode is there for the rest.
 - Cars don't see or hit each other. They race the clock, not each other.
 - I've only run it on macOS. It's built on eframe so Linux and Windows should work, but I haven't tried.
-- A saved brain only fits a network of the same shape. Loading one changes your ray and layer settings to match.
+- A saved brain only fits a network of the same shape. Loading one switches your sensors, layers and activation to match it (brains carry their sensor layout).
+- No simulation is reality. What the realistic model still simplifies: roll and pitch are modelled but not heave (the car never leaves the ground), aero follows pitch but not ride height, a tire's force builds up with one relaxation length rather than a full carcass model, and cars drive on the track surface's slope and banking rather than a full 3D world.
+
+## References
+
+Where the realistic model's numbers come from:
+
+- Tire curves: Pacejka "Magic Formula" ([racer.nl overview](http://www.racer.nl/reference/pacejka.htm)), PAC2002 example coefficients for a 235/60R16 tire ([PacTire .tir file](https://github.com/jcmadsen/PacTire_Matlab/blob/master/pac2002_235_60R16.tir)), a measured fit in [Sensors 18(3) 896](https://www.mdpi.com/1424-8220/18/3/896), shape factors in [arXiv 2504.20863](https://arxiv.org/pdf/2504.20863)
+- Camber and pressure: [Intrax on camber](https://www.intraxracing.nl/en/knowledgebase/what-is-camber-and-why-does-it-matter-for-handling/), [iRacing setup guide](https://ir-core-sites.iracing.com/members/pdfs/iRacing_Car_Setup_Guide_20100910.pdf), [cornering stiffness against temperature and pressure (arXiv 2604.02892)](https://arxiv.org/pdf/2604.02892)
+- GT3 gearing and engine: [Porsche 911 GT3 R](https://www.theracersgroup.com/racecars/porsche-911-gt3-r-991/), [911 GT3](https://www.supercars.net/blog/2000-porsche-911-gt3/)
+- Roll gradient and ride frequency rules of thumb: [suspension design journal](https://sites.google.com/view/designjournal2022/suspension/shock-absorbing-system/calculation)
+- The wall ride: Ross Chastain's "Hail Melon" at Martinsville, 2022 ([NASCAR](https://www.nascar.com/news-media/2023/10/24/a-year-later-ross-chastain-grasps-the-impact-of-the-hail-melon/?amp=1))
 
 ## License
 

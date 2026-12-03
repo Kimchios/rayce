@@ -7,11 +7,25 @@
 
 use crate::brain::Brain;
 use crate::car::{Car, CarState, DT, TRAIL_DT};
-use crate::config::{Config, TrackKind, TrainingMode};
+use crate::config::{Config, PhysicsModel, TrackKind, TrainingMode};
 use crate::evolution::{Champion, Evolution, GenStats, Lineage};
 use crate::math::*;
+use crate::physics::Vehicle;
+use crate::sensors::Layout;
 use crate::track::Track;
 use rayon::prelude::*;
+
+/// Most skid marks kept; the oldest fade out first.
+const MAX_SKIDS: usize = 24_000;
+
+/// One stretch of skid mark.
+#[derive(Clone, Copy, Debug)]
+pub struct Skid {
+    pub from: Vec2,
+    pub to: Vec2,
+    /// How hard the tire was sliding, 0..1.
+    pub strength: f32,
+}
 
 /// Result of one finished attempt, kept to build per-epoch statistics in continuous mode.
 struct Outcome {
@@ -28,8 +42,8 @@ pub struct World {
     pub evo: Evolution,
     /// Total fixed steps simulated since creation.
     pub steps: u64,
-    /// Number of rays the current brains were built for.
-    pub rays: usize,
+    /// The inputs and outputs the current brains were built for.
+    pub io: Layout,
     /// Set for one step whenever a generation (or continuous epoch) just ended.
     pub generation_ended: bool,
     /// Fastest single lap any car has driven on this track, updated the moment a lap ends.
@@ -42,30 +56,37 @@ pub struct World {
     /// Continuous mode only: total attempts finished since the last reset.
     pub episodes: u64,
     window: Vec<Outcome>,
+    /// Skid marks on the current track, oldest first. Only recorded while `record_skids` is on
+    /// (the window turns it on when it draws them).
+    pub skids: std::collections::VecDeque<Skid>,
+    pub record_skids: bool,
 }
 
 pub fn build_track(cfg: &Config) -> Result<Track, String> {
     let w = cfg.track.width;
-    match &cfg.track.kind {
+    let track = match &cfg.track.kind {
         TrackKind::Preset(p) => {
             Track::build(p.label(), p.control_points(), w).map_err(|e| e.to_string())
         }
-        TrackKind::Random { seed, complexity } => Ok(Track::random(*seed, *complexity, w)),
+        TrackKind::Random { seed, complexity } => {
+            Track::random(*seed, *complexity, w).map_err(|e| e.to_string())
+        }
         TrackKind::Custom(pts) => Track::build("custom", pts.clone(), w).map_err(|e| e.to_string()),
-    }
+    }?;
+    Ok(track.with_terrain(cfg.track.hills, cfg.track.banking))
 }
 
 impl World {
     pub fn new(cfg: &Config, track: Track) -> World {
         let mut evo = Evolution::new(cfg.race.seed);
-        let brains = evo.random_population(&cfg.layers(), cfg.race.population);
+        let brains = fresh_brains(&mut evo, cfg);
         let mut world = World {
             track,
             cars: Vec::new(),
             time: 0.0,
             evo,
             steps: 0,
-            rays: cfg.sensors.rays,
+            io: cfg.layout(),
             generation_ended: false,
             best_lap: None,
             epoch_best_lap: None,
@@ -73,6 +94,8 @@ impl World {
             lineages: Vec::new(),
             episodes: 0,
             window: Vec::new(),
+            skids: Default::default(),
+            record_skids: false,
         };
         world.install(brains, cfg);
         world
@@ -87,7 +110,7 @@ impl World {
                 .collect(),
             TrainingMode::Generational => Vec::new(),
         };
-        self.cars = spawn(&brains, &self.track, self.rays);
+        self.cars = spawn(&brains, &self.track, self.io.rays);
         self.time = 0.0;
         self.window.clear();
     }
@@ -115,10 +138,21 @@ impl World {
         }
 
         let track = &self.track;
+        let veh = (cfg.car.physics == PhysicsModel::Realistic).then(|| Vehicle::new(cfg));
+        let (veh, io) = (veh.as_ref(), &self.io);
         if self.cars.len() >= 24 {
-            self.cars.par_iter_mut().for_each(|c| c.step(track, cfg));
+            self.cars
+                .par_iter_mut()
+                .for_each(|c| c.step_with(track, cfg, veh, io));
         } else {
-            self.cars.iter_mut().for_each(|c| c.step(track, cfg));
+            self.cars
+                .iter_mut()
+                .for_each(|c| c.step_with(track, cfg, veh, io));
+        }
+        if self.record_skids
+            && let Some(veh) = veh
+        {
+            self.lay_skids(veh);
         }
         self.time += DT;
         self.steps += 1;
@@ -173,7 +207,7 @@ impl World {
         let brains: Vec<Brain> = self.cars.iter().map(|c| c.brain.clone()).collect();
         self.evo.record(stats, cfg);
         let next = self.evo.next_population(&brains, &fitness, cfg);
-        self.cars = spawn(&next, &self.track, self.rays);
+        self.cars = spawn(&next, &self.track, self.io.rays);
         self.time = 0.0;
         self.generation_ended = true;
     }
@@ -191,14 +225,14 @@ impl World {
             self.cars.truncate(want);
             return;
         }
-        let layers = self.lineages[0].best.layers.clone();
+        let model = self.lineages[0].best.clone();
         while self.lineages.len() < want {
-            let brain = self.evo.random_brain(&layers);
+            let brain = self.evo.random_like(&model);
             self.cars.push(Car::new(
                 self.cars.len(),
                 brain.clone(),
                 &self.track,
-                self.rays,
+                self.io.rays,
             ));
             self.lineages
                 .push(Lineage::fresh(brain, cfg.evo.mutation_strength));
@@ -234,7 +268,7 @@ impl World {
         self.episodes += 1;
         self.lineages[i].report(&car.brain, fitness, car.finish_time);
         let brain = self.evo.next_attempt(&self.lineages[i], cfg);
-        self.cars[i] = Car::new(i, brain, &self.track, self.rays);
+        self.cars[i] = Car::new(i, brain, &self.track, self.io.rays);
     }
 
     /// An epoch is as many finished attempts as there are cars. It gets one line in the plots and
@@ -255,9 +289,41 @@ impl World {
         };
         self.evo.record(stats, cfg);
         for i in self.evo.cull(&mut self.lineages, cfg) {
-            self.cars[i] = Car::new(i, self.lineages[i].best.clone(), &self.track, self.rays);
+            self.cars[i] = Car::new(i, self.lineages[i].best.clone(), &self.track, self.io.rays);
         }
         self.generation_ended = true;
+    }
+
+    /// Extend the skid marks of every sliding tire.
+    fn lay_skids(&mut self, veh: &Vehicle) {
+        for car in &mut self.cars {
+            if !car.is_alive() {
+                car.skid_from = [None; 4];
+                continue;
+            }
+            let body = car.body();
+            for k in 0..4 {
+                let t = car.chassis.tires[k];
+                let slide = (t.slip.abs() / 0.12).max(t.slip_ratio.abs() / 0.15);
+                if t.usage > 0.95 && slide > 1.0 {
+                    let at = veh.wheel_pos(&body, k);
+                    if let Some(from) = car.skid_from[k] {
+                        let strength = (slide - 1.0).clamp(0.2, 1.0);
+                        self.skids.push_back(Skid {
+                            from,
+                            to: at,
+                            strength,
+                        });
+                    }
+                    car.skid_from[k] = Some(at);
+                } else {
+                    car.skid_from[k] = None;
+                }
+            }
+        }
+        while self.skids.len() > MAX_SKIDS {
+            self.skids.pop_front();
+        }
     }
 
     /// Fold laps completed this step into the track and epoch records.
@@ -314,12 +380,12 @@ impl World {
         match self.mode {
             TrainingMode::Generational => {
                 let brains: Vec<Brain> = self.cars.iter().map(|c| c.brain.clone()).collect();
-                self.cars = spawn(&brains, &self.track, self.rays);
+                self.cars = spawn(&brains, &self.track, self.io.rays);
             }
             TrainingMode::Continuous => {
                 for i in 0..self.cars.len() {
                     let brain = self.evo.next_attempt(&self.lineages[i], cfg);
-                    self.cars[i] = Car::new(i, brain, &self.track, self.rays);
+                    self.cars[i] = Car::new(i, brain, &self.track, self.io.rays);
                 }
             }
         }
@@ -331,10 +397,8 @@ impl World {
         self.mode = cfg.race.mode;
         self.clear_records();
         self.episodes = 0;
-        self.rays = cfg.sensors.rays;
-        let brains = self
-            .evo
-            .random_population(&cfg.layers(), cfg.race.population);
+        self.io = cfg.layout();
+        let brains = fresh_brains(&mut self.evo, cfg);
         self.install(brains, cfg);
     }
 
@@ -343,7 +407,7 @@ impl World {
         self.mode = cfg.race.mode;
         self.clear_records();
         self.episodes = 0;
-        self.rays = brain.layers[0].saturating_sub(crate::config::INPUT_EXTRA);
+        self.io = brain.io();
         let brains = self.evo.population_from(brain, cfg.race.population, cfg);
         self.install(brains, cfg);
     }
@@ -353,11 +417,12 @@ impl World {
     pub fn set_track(&mut self, track: Track) {
         let brains = self.current_brains();
         self.track = track;
+        self.skids.clear();
         self.clear_records();
         self.episodes = 0;
         self.window.clear();
         self.lineages.iter_mut().for_each(Lineage::invalidate);
-        self.cars = spawn(&brains, &self.track, self.rays);
+        self.cars = spawn(&brains, &self.track, self.io.rays);
         self.time = 0.0;
     }
 
@@ -400,6 +465,17 @@ impl World {
             (trail[i + 1] - trail[i]).angle(),
         ))
     }
+}
+
+/// A random population built for the settings' network: shape, activation and sensor layout.
+fn fresh_brains(evo: &mut Evolution, cfg: &Config) -> Vec<Brain> {
+    let io = cfg.layout();
+    let mut brains = evo.random_population(&cfg.layers(), cfg.race.population);
+    for b in &mut brains {
+        b.activation = cfg.evo.activation;
+        b.layout = Some(io.clone());
+    }
+    brains
 }
 
 fn spawn(brains: &[Brain], track: &Track, rays: usize) -> Vec<Car> {
@@ -537,7 +613,7 @@ mod tests {
             let cfg = config(mode, 20);
             let mut w = world(&cfg);
             let before = w.current_brains();
-            w.set_track(Track::random(3, 1.0, cfg.track.width));
+            w.set_track(Track::random(3, 1.0, cfg.track.width).unwrap());
             assert_eq!(before[0], w.cars[0].brain);
             assert_eq!(w.evo.generation, 0);
         }
@@ -590,13 +666,15 @@ mod tests {
         assert_eq!(w.evo.history.last().unwrap().best_time, Some(7.5));
         assert_eq!(w.epoch_best_lap, None, "the next epoch starts fresh");
         assert_eq!(w.best_lap, Some(7.5), "the all-time record stays");
-        w.set_track(Track::random(5, 1.0, cfg.track.width));
+        w.set_track(Track::random(5, 1.0, cfg.track.width).unwrap());
         assert_eq!(w.best_lap, None, "a new track has no record yet");
     }
 
     #[test]
     fn a_multi_lap_race_reports_single_laps_not_the_whole_race() {
         let mut cfg = config(TrainingMode::Continuous, 60);
+        // lap bookkeeping, not physics: the arcade car learns to finish fastest
+        cfg.car.physics = crate::config::PhysicsModel::Arcade;
         cfg.race.laps = 3;
         cfg.race.generation_time = 120.0;
         let mut w = world(&cfg);
@@ -638,5 +716,318 @@ mod tests {
         );
         let after: Vec<Brain> = w.lineages.iter().map(|l| l.best.clone()).collect();
         assert_eq!(brains, after);
+    }
+
+    #[test]
+    fn random_setting_changes_never_crash() {
+        use crate::config::{Crossover, Selection};
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        for seed in 0..4u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut cfg = config(TrainingMode::Continuous, 30);
+            cfg.race.generation_time = 3.0;
+            let mut w = world(&cfg);
+            for _ in 0..120 {
+                match rng.gen_range(0..12) {
+                    0 => cfg.race.population = rng.gen_range(0..60),
+                    1 => cfg.race.mode = TrainingMode::ALL[rng.gen_range(0..2)],
+                    2 => cfg.evo.selection = Selection::ALL[rng.gen_range(0..3)],
+                    3 => cfg.evo.crossover = Crossover::ALL[rng.gen_range(0..4)],
+                    4 => cfg.evo.cull_fraction = rng.gen_range(0.0..1.0),
+                    5 => cfg.evo.elitism = rng.gen_range(0..100),
+                    6 => cfg.evo.fresh_blood = rng.gen_range(0.0..1.0),
+                    7 => cfg.evo.truncation_frac = rng.gen_range(0.0..1.0),
+                    8 => {
+                        cfg.sensors.rays = rng.gen_range(1..40);
+                        w.reset_population(&cfg);
+                    }
+                    9 => cfg.evo.dry_attempts = rng.gen_range(0..10),
+                    10 => w.restart_generation(&cfg),
+                    _ => w.rules_changed(),
+                }
+                cfg.sanitize();
+                for _ in 0..rng.gen_range(1..150) {
+                    w.step(&cfg);
+                }
+                assert!(w.leader().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiny_population_with_a_harsh_cull_keeps_running() {
+        use crate::config::Selection;
+        for sel in Selection::ALL {
+            let mut cfg = config(TrainingMode::Continuous, 4);
+            cfg.evo.selection = sel;
+            cfg.evo.cull_fraction = 1.0;
+            cfg.evo.dry_attempts = 0;
+            let mut w = world(&cfg);
+            for _ in 0..60 * 30 {
+                w.step(&cfg);
+            }
+            assert!(w.evo.generation > 0);
+        }
+    }
+
+    #[test]
+    fn a_huge_network_and_wild_road_widths_keep_running() {
+        let mut cfg = config(TrainingMode::Continuous, 20);
+        cfg.track.kind = crate::config::TrackKind::Random {
+            seed: 7926,
+            complexity: 0.95,
+        };
+        let mut w = world(&cfg);
+        cfg.evo.hidden = vec![128, 64, 48, 24, 12, 8];
+        w.step(&cfg); // the network setting changed but has not been applied yet
+        w.reset_population(&cfg);
+        for width in [300.0, 2000.0, 20.0, 700.0, 96.0] {
+            cfg.track.width = width;
+            cfg.sanitize();
+            if let Ok(track) = build_track(&cfg) {
+                w.set_track(track);
+            }
+            w.rules_changed();
+            for _ in 0..120 {
+                w.step(&cfg);
+            }
+        }
+        assert_eq!(w.cars[0].brain.layers, cfg.layers());
+    }
+
+    /// Rays are drawn from the pose the car sensed from, so every reported hit must land on a
+    /// road edge (the car itself has moved on since).
+    #[test]
+    fn drawn_ray_hits_land_on_the_road_edge() {
+        use crate::track::point_seg_dist;
+        let cfg = config(TrainingMode::Generational, 40);
+        let mut w = world(&cfg);
+        let t = &w.track.clone();
+        let edge_dist = |p: Vec2| {
+            [&t.left, &t.right]
+                .iter()
+                .flat_map(|e| (0..t.n()).map(move |i| point_seg_dist(p, e[i], e[(i + 1) % t.n()])))
+                .fold(f32::MAX, f32::min)
+        };
+        let mut checked = 0;
+        for _ in 0..240 {
+            w.step(&cfg);
+            for c in w.cars.iter().filter(|c| c.is_alive()) {
+                let dirs = Car::ray_dirs(c.sense_heading, c.sensors.len(), cfg.sensors.fov_deg);
+                for (&d, dir) in c.sensors.iter().zip(dirs).filter(|(d, _)| **d < 0.999) {
+                    let end = c.sense_pos + dir * (d * cfg.sensors.range);
+                    assert!(
+                        edge_dist(end) < 0.05,
+                        "ray end {:.2} off the edge",
+                        edge_dist(end)
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000);
+    }
+
+    #[test]
+    fn with_bounce_walls_nobody_crashes_and_cars_stay_on_the_road() {
+        use crate::config::{PhysicsModel, Walls};
+        for physics in PhysicsModel::ALL {
+            let mut cfg = config(TrainingMode::Generational, 60);
+            cfg.race.walls = Walls::Bounce;
+            cfg.car.physics = physics;
+            let mut w = world(&cfg);
+            let mut hits = 0;
+            for _ in 0..60 * 4 {
+                w.step(&cfg);
+                for c in &w.cars {
+                    assert_ne!(c.state, CarState::Crashed, "{physics:?}: nobody crashes");
+                    let off = w.track.centerline_distance(c.pos, c.idx) - w.track.width * 0.5;
+                    assert!(off < 1.0, "{physics:?}: car centre {off:.1} past the edge");
+                }
+                hits += w.cars.iter().map(|c| c.wall_hits).sum::<u32>();
+            }
+            assert!(hits > 0, "{physics:?}: random drivers hit walls");
+        }
+    }
+
+    #[test]
+    fn random_drivers_never_break_the_realistic_physics() {
+        use crate::config::Walls;
+        for (walls, preset) in [
+            (Walls::Crash, crate::presets::CarPreset::Gt3),
+            (Walls::Bounce, crate::presets::CarPreset::Formula),
+            (Walls::Runoff, crate::presets::CarPreset::Drift),
+            (Walls::Bounce, crate::presets::CarPreset::Kart),
+        ] {
+            let mut cfg = config(TrainingMode::Continuous, 120);
+            cfg.race.walls = walls;
+            let car = preset.build();
+            (cfg.car.real, cfg.car.length, cfg.car.width) = (car.real, car.length, car.width);
+            cfg.sanitize();
+            let top = cfg.car.real.top_speed() / crate::physics::METERS_PER_UNIT;
+            let mut w = world(&cfg);
+            for _ in 0..60 * 60 {
+                w.step(&cfg);
+            }
+            for c in &w.cars {
+                let fine =
+                    c.pos.x.is_finite() && c.vel.length().is_finite() && c.yaw_rate.is_finite();
+                assert!(fine, "{walls:?} {preset:?}: car {} went non-finite", c.id);
+                assert!(
+                    c.speed() < top * 1.5,
+                    "{walls:?} {preset:?}: {} u/s",
+                    c.speed()
+                );
+                assert!(
+                    c.yaw_rate.abs() < 40.0,
+                    "{walls:?} {preset:?}: spinning {}",
+                    c.yaw_rate
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_random_cars_drive_off_the_grid() {
+        let cfg = config(TrainingMode::Generational, 300);
+        let mut w = world(&cfg);
+        for _ in 0..90 {
+            w.step(&cfg);
+        }
+        let moved = w.cars.iter().filter(|c| c.best_progress > 15.0).count();
+        // Before the throttle bias only about 42% got going. The rest of the misses here did
+        // launch, but random steering curled them round instead of along the track.
+        assert!(
+            moved * 10 >= 300 * 8,
+            "only {moved}/300 random cars got going"
+        );
+    }
+}
+
+/// Throughput benchmarks: `cargo test --release bench -- --ignored --nocapture`.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn warmed(pop: usize) -> (Config, World) {
+        warmed_with(pop, &Config::default().evo.hidden)
+    }
+
+    fn warmed_with(pop: usize, hidden: &[usize]) -> (Config, World) {
+        let mut cfg = Config::default();
+        cfg.race.population = pop;
+        cfg.evo.hidden = hidden.to_vec();
+        let mut w = World::new(&cfg, build_track(&cfg).unwrap());
+        for _ in 0..300 {
+            w.step(&cfg);
+        }
+        (cfg, w)
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_world() {
+        let big = [128, 64, 48, 24, 12, 8];
+        for (pop, steps, hidden) in [
+            (150, 6000, &[10, 8][..]),
+            (2000, 1000, &[10, 8][..]),
+            (2500, 300, &[32, 16][..]),
+            (500, 300, &big[..]),
+        ] {
+            let (cfg, mut w) = warmed_with(pop, hidden);
+            let t = Instant::now();
+            for _ in 0..steps {
+                w.step(&cfg);
+            }
+            let s = t.elapsed().as_secs_f64();
+            eprintln!(
+                "BENCH world pop {pop} hidden {hidden:?}: {:.0} steps/s, {:.2} M car-steps/s, best {:?}",
+                steps as f64 / s,
+                (pop * steps) as f64 / s / 1e6,
+                w.evo.best_ever.as_ref().map(|c| c.fitness)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_parts() {
+        let (cfg, w) = warmed(2000);
+        let cars: Vec<Car> = w.cars.iter().filter(|c| c.is_alive()).cloned().collect();
+        let n = cars.len();
+        let reps = 50;
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            let ns = t.elapsed().as_nanos() as f64 / (reps * n) as f64;
+            eprintln!("BENCH {name}: {ns:.0} ns per car");
+        };
+        let mut c2 = cars.clone();
+        let veh = Vehicle::new(&cfg);
+        let io = cfg.layout();
+        time("full car.step (1 thread)", &mut || {
+            for (c, o) in c2.iter_mut().zip(&cars) {
+                c.clone_from(o);
+                c.step_with(&w.track, &cfg, Some(&veh), &io);
+            }
+        });
+        let mut c4 = cars.clone();
+        time("realistic physics only", &mut || {
+            for (c, o) in c4.iter_mut().zip(&cars) {
+                c.clone_from(o);
+                let mut body = c.body();
+                crate::physics::step_realistic(
+                    &mut body,
+                    &mut c.chassis,
+                    0.1,
+                    0.8,
+                    0.0,
+                    &veh,
+                    &crate::physics::Ground::FLAT,
+                    DT,
+                );
+                black_box(&body);
+            }
+        });
+        let mut c3 = cars.clone();
+        time("clone only", &mut || {
+            for (c, o) in c3.iter_mut().zip(&cars) {
+                c.clone_from(o);
+            }
+        });
+        let mut out = vec![0.0; cfg.sensors.rays];
+        let mut dirs = vec![Vec2::ZERO; cfg.sensors.rays];
+        let fov = cfg.sensors.fov_deg.to_radians();
+        time("cast_fan", &mut || {
+            for c in &cars {
+                for (d, r) in
+                    dirs.iter_mut()
+                        .zip(Car::ray_dirs(c.heading, out.len(), cfg.sensors.fov_deg))
+                {
+                    *d = r;
+                }
+                w.track.cast_fan(
+                    c.pos,
+                    c.heading,
+                    fov,
+                    &dirs,
+                    cfg.sensors.range,
+                    c.idx,
+                    &mut out,
+                );
+                black_box(&out);
+            }
+        });
+        let mut acts: Vec<Vec<Vec<f32>>> = cars.iter().map(|c| c.acts.clone()).collect();
+        time("brain.forward", &mut || {
+            for (c, a) in cars.iter().zip(acts.iter_mut()) {
+                c.brain.forward(a);
+                black_box(&a);
+            }
+        });
     }
 }

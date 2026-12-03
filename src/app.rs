@@ -1,7 +1,7 @@
 //! The eframe application: frame loop, input handling and the central world view.
 
 use crate::brain::Brain;
-use crate::config::{Config, INPUT_EXTRA, Rules, TrackCfg, TrackKind, TrainingMode};
+use crate::config::{Config, Rules, TrackCfg, TrackKind, TrainingMode};
 use crate::editor::Editor;
 use crate::ladder::Ladder;
 use crate::render::{self, Scene};
@@ -72,6 +72,76 @@ pub struct LaunchOpts {
     pub shot: Option<(String, f32)>,
 }
 
+/// A rolling record of the selected car, for the inspector's plots.
+#[derive(Default)]
+pub struct Telemetry {
+    car: Option<usize>,
+    last_age: f32,
+    /// (car age s, speed km/h, forward g, sideways g, gas, brake, steer)
+    pub samples: std::collections::VecDeque<[f32; 7]>,
+}
+
+impl Telemetry {
+    /// Seconds of history kept.
+    const SPAN: f32 = 20.0;
+
+    /// Add the car's current state; starts over when the selection changes or the car respawns.
+    pub fn record(&mut self, car: Option<&crate::car::Car>) {
+        let Some(car) = car else {
+            self.samples.clear();
+            self.car = None;
+            return;
+        };
+        if self.car != Some(car.id) || car.age < self.last_age {
+            self.samples.clear();
+            self.car = Some(car.id);
+        }
+        if car.age == self.last_age && !self.samples.is_empty() {
+            return;
+        }
+        self.last_age = car.age;
+        let g = crate::physics::GRAVITY;
+        self.samples.push_back([
+            car.age,
+            car.speed() * crate::physics::METERS_PER_UNIT * 3.6,
+            car.chassis.ax / g,
+            car.chassis.ay / g,
+            car.gas,
+            car.brake,
+            car.steer,
+        ]);
+        while self
+            .samples
+            .front()
+            .is_some_and(|s| car.age - s[0] > Self::SPAN)
+        {
+            self.samples.pop_front();
+        }
+    }
+}
+
+/// A car driven from the keyboard, racing on the same track and physics as the population.
+pub struct Player {
+    pub car: crate::car::Car,
+    /// Steering, gas and brake from the keys, eased in so a tap isn't a jolt.
+    pub controls: [f32; 3],
+    /// Seconds the car has been out (crashed, stalled or finished) before it respawns.
+    pub out_for: f32,
+    pub best_lap: Option<f32>,
+}
+
+impl Player {
+    fn new(world: &World) -> Player {
+        let brain = Brain::new(vec![1, 2], vec![0.0; 4]); // never used: the keys drive
+        Player {
+            car: crate::car::Car::new(usize::MAX, brain, &world.track, world.io.rays),
+            controls: [0.0; 3],
+            out_for: 0.0,
+            best_lap: None,
+        }
+    }
+}
+
 pub struct App {
     pub cfg: Config,
     pub world: World,
@@ -94,6 +164,8 @@ pub struct App {
     pub config_files: Vec<String>,
     pub track_files: Vec<String>,
     pub frame_ms: f32,
+    pub telemetry: Telemetry,
+    pub player: Option<Player>,
     fit_once: bool,
     started: Instant,
     shot: Option<Shot>,
@@ -150,6 +222,8 @@ impl App {
             config_files: crate::editor::list_json("configs"),
             track_files: crate::editor::list_json(crate::editor::TRACK_DIR),
             frame_ms: 16.0,
+            telemetry: Telemetry::default(),
+            player: None,
             fit_once: false,
             started: Instant::now(),
             shot: opts.shot.map(|(path, secs)| Shot {
@@ -168,16 +242,53 @@ impl App {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
+    /// The car the camera, dashboard and inspector look at: yours while you drive.
     pub fn selected_car(&self) -> Option<&crate::car::Car> {
-        self.selected.and_then(|i| self.world.cars.get(i))
+        match &self.player {
+            Some(p) => Some(&p.car),
+            None => self.selected.and_then(|i| self.world.cars.get(i)),
+        }
     }
 
-    /// True when the network the cars run no longer matches the sensor/hidden settings.
+    pub fn toggle_player(&mut self) {
+        self.player = match self.player {
+            Some(_) => None,
+            None => {
+                self.cam.mode = CamMode::Follow;
+                self.run.turbo = false;
+                self.run.speed = 1.0;
+                self.toast("You're driving: arrows or WASD. P to stop.");
+                Some(Player::new(&self.world))
+            }
+        };
+    }
+
+    /// Read the keys into the player's controls.
+    fn player_keys(&mut self, ctx: &egui::Context, dt: f32) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        let held = |keys: [Key; 2]| ctx.input(|i| keys.iter().any(|&k| i.key_down(k)));
+        let typing = ctx.egui_wants_keyboard_input();
+        let on = |keys| if !typing && held(keys) { 1.0 } else { 0.0 };
+        // screen y grows downward, so a growing heading turns right
+        let steer = on([Key::ArrowRight, Key::D]) - on([Key::ArrowLeft, Key::A]);
+        let target = [
+            steer,
+            on([Key::ArrowUp, Key::W]),
+            on([Key::ArrowDown, Key::S]),
+        ];
+        for (c, t) in p.controls.iter_mut().zip(target) {
+            *c += (t - *c) * (dt * 8.0).min(1.0);
+        }
+    }
+
+    /// True when the network the cars run no longer matches the sensor and network settings.
     pub fn shape_dirty(&self) -> bool {
-        self.world
-            .cars
-            .first()
-            .is_some_and(|c| c.brain.layers != self.cfg.layers())
+        self.world.io != self.cfg.layout()
+            || self.world.cars.first().is_some_and(|c| {
+                c.brain.layers != self.cfg.layers() || c.brain.activation != self.cfg.evo.activation
+            })
     }
 
     /// Replace all settings from a file. A different network shape starts a fresh population.
@@ -197,8 +308,9 @@ impl App {
     pub fn load_brain(&mut self, path: &str) {
         match Brain::load(path) {
             Ok(b) => {
-                self.cfg.sensors.rays = b.layers[0].saturating_sub(INPUT_EXTRA).max(1);
+                b.io().apply_to(&mut self.cfg.sensors);
                 self.cfg.evo.hidden = b.layers[1..b.layers.len() - 1].to_vec();
+                self.cfg.evo.activation = b.activation;
                 self.world.seed_with(&b, &self.cfg);
                 self.toast(format!("loaded {path}"));
             }
@@ -216,6 +328,11 @@ impl App {
             .filter(|c| c.is_alphanumeric())
             .collect();
         let path = format!("brains/{name}-{tag}-g{}.json", self.world.evo.generation);
+        // always save what the inputs and outputs mean, so the brain loads into the right setup
+        let brain = Brain {
+            layout: Some(brain.io()),
+            ..brain.clone()
+        };
         match brain.save(&path) {
             Ok(()) => {
                 self.brain_files = crate::editor::list_json("brains");
@@ -258,6 +375,23 @@ impl App {
 
     fn step_world(&mut self) {
         self.world.step(&self.cfg);
+        if let Some(p) = self.player.as_mut() {
+            let realistic = self.cfg.car.physics == crate::config::PhysicsModel::Realistic;
+            let veh = realistic.then(|| crate::physics::Vehicle::new(&self.cfg));
+            p.car
+                .step_manual(&self.world.track, &self.cfg, veh.as_ref(), p.controls);
+            if let Some(lap) = p.car.laps.event {
+                p.best_lap = Some(p.best_lap.map_or(lap, |b: f32| b.min(lap)));
+            }
+            if !p.car.is_alive() {
+                p.out_for += crate::car::DT;
+                if p.out_for > 1.5 {
+                    let best = p.best_lap;
+                    *p = Player::new(&self.world);
+                    p.best_lap = best;
+                }
+            }
+        }
         if self.world.generation_ended && self.cfg.race.endless {
             self.ladder_epoch();
         }
@@ -339,7 +473,7 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (space, f1, restart, turbo, fit, step) = ctx.input(|i| {
+        let (space, f1, restart, turbo, fit, step, drive) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::F1),
@@ -347,8 +481,12 @@ impl App {
                 i.key_pressed(Key::T),
                 i.key_pressed(Key::F),
                 i.key_pressed(Key::Period),
+                i.key_pressed(Key::P),
             )
         });
+        if drive {
+            self.toggle_player();
+        }
         if space {
             self.run.paused = !self.run.paused;
         }
@@ -478,7 +616,7 @@ impl App {
         let painter = painter.with_clip_rect(rect);
         self.world_input(&resp, rect);
 
-        if self.follow_leader && !self.editor.active {
+        if self.follow_leader && !self.editor.active && self.player.is_none() {
             self.selected = self.world.leader();
         }
         // lowering the population removes cars; don't keep pointing at one that is gone
@@ -486,6 +624,8 @@ impl App {
             self.selected = None;
         }
         let follow = self.selected_car().map(|c| c.pos);
+        let selected = self.selected.and_then(|i| self.world.cars.get(i));
+        self.telemetry.record(selected);
         let track = match (&self.editor.preview, self.editor.active) {
             (Some(t), true) => t,
             _ => &self.world.track,
@@ -509,7 +649,16 @@ impl App {
             cam: self.cam,
         };
         render::draw_background(&scene, self.dev);
+        if self.cfg.race.walls == crate::config::Walls::Runoff && !self.editor.active {
+            render::draw_runoff(&scene, track, self.cfg.race.runoff_width);
+        }
         render::draw_track(&scene, track, &self.view);
+        let realistic = self.cfg.car.physics == crate::config::PhysicsModel::Realistic;
+        self.world.record_skids = self.view.skids && realistic;
+        if self.view.skids && !self.editor.active {
+            let width = 0.3 / crate::physics::METERS_PER_UNIT;
+            render::draw_skids(&scene, self.world.skids.iter(), width);
+        }
 
         if self.editor.active {
             render::draw_editor_points(
@@ -541,6 +690,16 @@ impl App {
             render::draw_trail(&scene, car);
         }
         render::draw_cars(&scene, &self.world, &self.cfg, &self.view, self.selected);
+        if let Some(p) = &self.player {
+            render::draw_player(&scene, &p.car, &self.cfg);
+        }
+        if self.view.wheels
+            && realistic
+            && let Some(car) = self.selected_car()
+        {
+            let veh = crate::physics::Vehicle::new(&self.cfg);
+            render::draw_wheels(&scene, car, &veh);
+        }
         render::draw_sensors(&scene, &self.world, &self.cfg, &self.view, self.selected);
         if self.view.labels {
             render::draw_labels(&scene, &self.world);
@@ -552,6 +711,11 @@ impl App {
         }
         if self.view.hud {
             render::draw_hud(&scene, &self.hud_lines());
+        }
+        if self.view.dashboard
+            && let Some(car) = self.selected_car()
+        {
+            render::draw_dashboard(&scene, car, &self.cfg);
         }
     }
 
@@ -587,6 +751,14 @@ impl App {
             ),
         };
         let mut lines = vec![status, laps, format!("best run {best}")];
+        if let Some(p) = &self.player {
+            lines.push(format!(
+                "YOU: lap {:.2}s | best {} | AI record {}",
+                p.car.laps.current(p.car.age),
+                lap(p.best_lap),
+                lap(w.best_lap)
+            ));
+        }
         if self.cfg.race.endless {
             lines.push(format!(
                 "endless level {} | {}/{} epochs without a faster lap",
@@ -599,7 +771,7 @@ impl App {
             "{} | {:.0}u | {} rays | {:.0} steps/s{}",
             w.track.name,
             w.track.length,
-            w.rays,
+            w.io.rays,
             self.run.sps,
             if self.run.paused { " | PAUSED" } else { "" }
         ));
@@ -615,6 +787,7 @@ impl eframe::App for App {
 
         self.cfg.sanitize();
         self.shortcuts(&ctx);
+        self.player_keys(&ctx, dt);
         self.advance(dt);
         self.sync_track(&ctx);
         self.sync_rules(&ctx);

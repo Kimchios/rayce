@@ -11,7 +11,10 @@ mod headless;
 mod ladder;
 mod math;
 mod panels;
+mod physics;
+mod presets;
 mod render;
+mod sensors;
 mod sim;
 mod track;
 mod view;
@@ -33,6 +36,10 @@ OPTIONS:
     --track <name>         preset name (oval, speedway, clover, bean, serpentine, grandprix)
                            or random:<seed>
     --mode <name>          generational or continuous (default continuous)
+    --car <name>           realistic car preset: gt3, formula, hothatch, drift, rally, kart, muscle
+    --physics <name>       realistic (default) or arcade
+    --walls <name>         crash (default), bounce or runoff
+    --wet <0..1>           track wetness
     --pop <N>              population size
     --seed <N>             RNG seed
     --load <file>          seed the population from a saved brain
@@ -48,6 +55,7 @@ OPTIONS:
     -h, --help             show this help
 
 KEYS:
+    P drive a car yourself (arrows or WASD)
     Space pause   . step   R restart generation   T turbo   F fit camera   F1 developer mode
 ";
 
@@ -85,6 +93,7 @@ fn parse_args() -> Result<Args, String> {
         cfg: Config::default(),
     };
     let (mut track, mut pop, mut seed) = (None::<String>, None::<usize>, None::<u64>);
+    let (mut car, mut physics, mut walls, mut wet) = (None, None, None, None::<f32>);
     while let Some(arg) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         let num = |name: &str, s: String| {
@@ -117,6 +126,37 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--pop" => pop = Some(num("--pop", val("--pop")?)? as usize),
+            "--car" => {
+                let name = val("--car")?.to_lowercase();
+                let found = presets::CarPreset::ALL
+                    .into_iter()
+                    .find(|p| p.key() == name);
+                car = Some(found.ok_or_else(|| {
+                    let names: Vec<&str> =
+                        presets::CarPreset::ALL.iter().map(|p| p.key()).collect();
+                    format!("unknown car {name:?} ({})", names.join(", "))
+                })?);
+            }
+            "--physics" => {
+                physics = Some(match val("--physics")?.to_lowercase().as_str() {
+                    "realistic" => config::PhysicsModel::Realistic,
+                    "arcade" => config::PhysicsModel::Arcade,
+                    other => {
+                        return Err(format!("unknown physics {other:?} (realistic or arcade)"));
+                    }
+                })
+            }
+            "--walls" => {
+                walls = Some(match val("--walls")?.to_lowercase().as_str() {
+                    "crash" => config::Walls::Crash,
+                    "bounce" => config::Walls::Bounce,
+                    "runoff" => config::Walls::Runoff,
+                    other => {
+                        return Err(format!("unknown walls {other:?} (crash, bounce or runoff)"));
+                    }
+                })
+            }
+            "--wet" => wet = Some(num("--wet", val("--wet")?)? as f32),
             "--seed" => seed = Some(num("--seed", val("--seed")?)? as u64),
             "--config" => a.cfg = Config::load(&val("--config")?)?,
             "--track" => track = Some(val("--track")?),
@@ -135,6 +175,21 @@ fn parse_args() -> Result<Args, String> {
     if let Some(s) = seed {
         a.cfg.race.seed = s;
     }
+    if let Some(p) = car {
+        let c = p.build();
+        (a.cfg.car.real, a.cfg.car.length, a.cfg.car.width) = (c.real, c.length, c.width);
+        a.cfg.car.physics = config::PhysicsModel::Realistic;
+    }
+    if let Some(p) = physics {
+        a.cfg.car.physics = p;
+    }
+    if let Some(w) = walls {
+        a.cfg.race.walls = w;
+    }
+    if let Some(w) = wet {
+        a.cfg.env.wetness = w;
+    }
+    a.cfg.sanitize();
     Ok(a)
 }
 
